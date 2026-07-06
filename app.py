@@ -6,6 +6,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from modules.trial_balance import load_wtb_master
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -170,21 +172,23 @@ RECOMMENDED_VAT_BY_JURISDICTION = {
     },
 }
 
-# Chart of accounts used in the Account dropdown
-ACCOUNTS = [
-    "Consulting Revenue",
-    "Sales Revenue",
-    "Stripe Payouts",
-    "Software Expense",
-    "Office Supplies",
-    "Office Rent",
-    "Bank Charges",
-    "Stripe Fees",
-    "Director Loan",
-    "Owner Drawings",
-    "Capital Introduced",
-    "Suspense",
-]
+# Working Trial Balance Master — single source of truth for WTB accounts.
+# Loaded and validated from templates/default_wtb.xlsx (see modules/trial_balance.py).
+WTB_MASTER = load_wtb_master()
+
+# Only active accounts appear in the Account dropdown
+ACTIVE_ACCOUNT_NAMES = WTB_MASTER.loc[
+    WTB_MASTER["Active"] == "Yes", "Account Name"
+].tolist()
+
+# Account lookups built from the WTB Master
+WTB_CODE_BY_ACCOUNT = dict(zip(WTB_MASTER["Account Name"], WTB_MASTER["Code"]))
+WTB_CLASSIFICATION_BY_ACCOUNT = dict(
+    zip(WTB_MASTER["Account Name"], WTB_MASTER["P&L / Balance Sheet"])
+)
+WTB_GROUP_BY_ACCOUNT = dict(
+    zip(WTB_MASTER["Account Name"], WTB_MASTER["Account Group"])
+)
 
 TRANSACTION_TYPES = [
     "Income",
@@ -200,7 +204,7 @@ TRANSACTION_TYPES = [
 ]
 
 # Blank option lets Streamlit show an empty dropdown before the user chooses a value
-ACCOUNT_OPTIONS = [""] + ACCOUNTS
+ACCOUNT_OPTIONS = [""] + ACTIVE_ACCOUNT_NAMES
 TRANSACTION_TYPE_OPTIONS = [""] + TRANSACTION_TYPES
 
 # VAT rate suggestions use account and transaction type (not the client default for every row)
@@ -256,46 +260,6 @@ TRIAL_BALANCE_COLUMNS = [
     "Prior Year Debit",
     "Prior Year Credit",
 ]
-
-TB_CLASSIFICATION_PL = "Profit & Loss"
-TB_CLASSIFICATION_BS = "Balance Sheet"
-
-# Chart of accounts for Working Trial Balance presentation.
-# Income statement codes start at 1000; balance sheet codes start at 2000.
-WORKING_TRIAL_BALANCE_CHART = {
-    # 1000 Revenue
-    "Consulting Revenue": {"code": "1000.1", "classification": TB_CLASSIFICATION_PL},
-    "Sales Revenue": {"code": "1000.2", "classification": TB_CLASSIFICATION_PL},
-    "Stripe Payouts": {"code": "1000.3", "classification": TB_CLASSIFICATION_PL},
-    # 1200 Administrative Expenses
-    "Software Expense": {"code": "1200.1", "classification": TB_CLASSIFICATION_PL},
-    "Office Supplies": {"code": "1200.2", "classification": TB_CLASSIFICATION_PL},
-    "Office Rent": {"code": "1200.3", "classification": TB_CLASSIFICATION_PL},
-    "Professional Fees": {"code": "1200.4", "classification": TB_CLASSIFICATION_PL},
-    "Telephone & Internet": {"code": "1200.5", "classification": TB_CLASSIFICATION_PL},
-    "Travel Expense": {"code": "1200.6", "classification": TB_CLASSIFICATION_PL},
-    "Meals & Entertainment": {"code": "1200.7", "classification": TB_CLASSIFICATION_PL},
-    "Stripe Fees": {"code": "1200.8", "classification": TB_CLASSIFICATION_PL},
-    "PayPal Fees": {"code": "1200.9", "classification": TB_CLASSIFICATION_PL},
-    "Bank Charges": {"code": "1200.10", "classification": TB_CLASSIFICATION_PL},
-    "Suspense": {"code": "1200.99", "classification": TB_CLASSIFICATION_PL},
-    # 2100 Current Assets
-    "Trade Receivables": {"code": "2100.1", "classification": TB_CLASSIFICATION_BS},
-    "VAT Receivable": {"code": "2100.2", "classification": TB_CLASSIFICATION_BS},
-    "Prepayments": {"code": "2100.3", "classification": TB_CLASSIFICATION_BS},
-    # 2200 Cash & Bank
-    "Bank": {"code": "2200.1", "classification": TB_CLASSIFICATION_BS},
-    # 3000 Current Liabilities
-    "Trade Payables": {"code": "3000.1", "classification": TB_CLASSIFICATION_BS},
-    "VAT Payable": {"code": "3000.2", "classification": TB_CLASSIFICATION_BS},
-    "Payroll Liabilities": {"code": "3000.3", "classification": TB_CLASSIFICATION_BS},
-    # 4000 Non-current Liabilities
-    "Director Loan": {"code": "4000.1", "classification": TB_CLASSIFICATION_BS},
-    # 5000 Equity
-    "Capital Introduced": {"code": "5000.1", "classification": TB_CLASSIFICATION_BS},
-    "Owner Drawings": {"code": "5000.2", "classification": TB_CLASSIFICATION_BS},
-    "Retained Earnings": {"code": "5000.3", "classification": TB_CLASSIFICATION_BS},
-}
 
 # Lucky Cookie professional standard transaction layout (fixed column order)
 STANDARD_COLUMNS = [
@@ -1210,13 +1174,22 @@ def get_trial_balance_account_details(account_name: str) -> dict:
     """
     Look up the Working Trial Balance code and classification for an account.
 
-    Unknown accounts are placed at the end with code 9999.99.
+    Raises ValueError when the account does not exist in the WTB Master —
+    unknown GL accounts must never receive a guessed fallback code.
     """
     cleaned_name = str(account_name).strip()
-    if cleaned_name in WORKING_TRIAL_BALANCE_CHART:
-        return WORKING_TRIAL_BALANCE_CHART[cleaned_name]
+    if cleaned_name in WTB_CODE_BY_ACCOUNT:
+        return {
+            "code": WTB_CODE_BY_ACCOUNT[cleaned_name],
+            "classification": WTB_CLASSIFICATION_BY_ACCOUNT[cleaned_name],
+            "account_group": WTB_GROUP_BY_ACCOUNT[cleaned_name],
+        }
 
-    return {"code": "9999.99", "classification": TB_CLASSIFICATION_PL}
+    raise ValueError(
+        f"Account '{cleaned_name}' exists in the General Ledger but was not found "
+        "in the WTB Master (templates/default_wtb.xlsx). "
+        "Add it to the WTB Master before generating the Trial Balance."
+    )
 
 
 def generate_trial_balance(general_ledger: pd.DataFrame) -> pd.DataFrame:
@@ -1228,6 +1201,8 @@ def generate_trial_balance(general_ledger: pd.DataFrame) -> pd.DataFrame:
     Current year balances = total debits minus total credits per account.
     Prior year columns are left blank for now.
     Uses gross-only GL balances. VAT is not posted separately in the TB.
+
+    Raises ValueError when a GL account is not defined in the WTB Master.
     """
     if general_ledger.empty:
         return pd.DataFrame(columns=TRIAL_BALANCE_COLUMNS)
@@ -2247,16 +2222,22 @@ if uploaded_file is not None:
             )
 
             if st.button("Generate Trial Balance"):
-                st.session_state.trial_balance = generate_trial_balance(
-                    st.session_state.general_ledger
-                )
-                st.session_state.trial_balance_validation = validate_trial_balance(
-                    st.session_state.trial_balance
-                )
-                st.success(
-                    f"Generated Trial Balance with "
-                    f"{len(st.session_state.trial_balance)} accounts."
-                )
+                try:
+                    st.session_state.trial_balance = generate_trial_balance(
+                        st.session_state.general_ledger
+                    )
+                except ValueError as error:
+                    st.session_state.trial_balance = None
+                    st.session_state.trial_balance_validation = None
+                    st.error(f"Trial Balance generation stopped: {error}")
+                else:
+                    st.session_state.trial_balance_validation = validate_trial_balance(
+                        st.session_state.trial_balance
+                    )
+                    st.success(
+                        f"Generated Trial Balance with "
+                        f"{len(st.session_state.trial_balance)} accounts."
+                    )
 
         if st.session_state.get("trial_balance") is not None:
             st.subheader("Trial Balance")
