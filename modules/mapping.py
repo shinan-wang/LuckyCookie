@@ -253,3 +253,104 @@ def load_mapping_library(
     global_mapping = load_global_mapping(path, wtb_master)
     client_mapping = load_client_mapping(path, wtb_master)
     return global_mapping, client_mapping
+
+
+# ---------------------------------------------------------------------------
+# Exact Mapping Engine
+# ---------------------------------------------------------------------------
+
+
+def _is_blank(value) -> bool:
+    """Return True when a cell is empty, None, NaN, or whitespace-only."""
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() == ""
+
+
+def _active_lookup(mapping: pd.DataFrame) -> dict[str, str]:
+    """Build a normalized-description → WTB Code lookup from active rows."""
+    active_rows = mapping[mapping["Active"] == "Yes"]
+    return {
+        normalize_description(row["Raw Description"]): row["WTB Code"]
+        for _, row in active_rows.iterrows()
+    }
+
+
+def apply_exact_mappings(
+    transactions: pd.DataFrame,
+    client_id: str,
+    global_mapping: pd.DataFrame,
+    client_mapping: pd.DataFrame,
+    wtb_master: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Fill blank Account values using exact Mapping Library matches.
+
+    Lookup order per transaction:
+    1. Active Client Mapping match on (client_id, normalized Description)
+    2. Active Global Mapping match on normalized Description
+    3. No mapping found — Account stays blank (no Suspense fallback)
+
+    Matched WTB Codes are resolved to Account Names via the WTB Master.
+    Existing Account values are never overwritten, rows/columns/order are
+    preserved, and the input DataFrame is not modified.
+
+    Raises ValueError for an invalid client_id, or when a matched WTB Code
+    cannot be resolved to an active WTB account.
+    """
+    if not CLIENT_ID_PATTERN.fullmatch(str(client_id)):
+        raise ValueError(
+            f"Invalid client_id '{client_id}': expected lowercase letters (a-z), "
+            "numbers (0-9), underscores (_), and hyphens (-) only."
+        )
+
+    account_name_by_code = dict(zip(wtb_master["Code"], wtb_master["Account Name"]))
+    wtb_active_by_code = dict(zip(wtb_master["Code"], wtb_master["Active"]))
+
+    client_rows = client_mapping[client_mapping["Client ID"] == str(client_id)]
+    client_lookup = _active_lookup(client_rows)
+    global_lookup = _active_lookup(global_mapping)
+
+    def resolve_account_name(wtb_code: str, description) -> str:
+        if wtb_code not in account_name_by_code:
+            raise ValueError(
+                f"Mapping for description '{description}' points to WTB Code "
+                f"'{wtb_code}', which does not exist in the WTB Master."
+            )
+        if wtb_active_by_code[wtb_code] != "Yes":
+            raise ValueError(
+                f"Mapping for description '{description}' points to WTB Code "
+                f"'{wtb_code}', which references an inactive WTB account."
+            )
+        return account_name_by_code[wtb_code]
+
+    mapped = transactions.copy()
+
+    # An all-blank Account column can arrive as float64 (NaN); make it able
+    # to hold Account Name strings without changing any values
+    if "Account" in mapped.columns and mapped["Account"].dtype != object:
+        mapped["Account"] = mapped["Account"].astype(object)
+
+    for index, row in mapped.iterrows():
+        if not _is_blank(row.get("Account", "")):
+            continue
+
+        description = row.get("Description", "")
+        if _is_blank(description):
+            continue
+        normalized = normalize_description(description)
+
+        wtb_code = client_lookup.get(normalized)
+        if wtb_code is None:
+            wtb_code = global_lookup.get(normalized)
+        if wtb_code is None:
+            continue
+
+        mapped.at[index, "Account"] = resolve_account_name(wtb_code, description)
+
+    return mapped
