@@ -1,5 +1,6 @@
 """Lucky Cookie — personal AI bookkeeping application (v0.1 Bookkeeper MVP)."""
 
+import re
 from datetime import date, datetime
 from pathlib import Path
 
@@ -320,10 +321,36 @@ COLUMN_HINTS = {
 AMOUNT_MODE_SINGLE = "Single Amount column"
 AMOUNT_MODE_SPLIT = "Money In and Money Out columns"
 
+# Stable client identifier for future Client Mapping Library records
+CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+
 
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
+
+
+def normalize_client_id(raw_client_id: str) -> str:
+    """Trim whitespace, lowercase, and convert spaces to underscores."""
+    return str(raw_client_id).strip().lower().replace(" ", "_")
+
+
+def validate_client_id(client_id: str) -> str | None:
+    """
+    Return an error message for a normalised Client ID, or None when valid.
+
+    Valid Client IDs contain only a-z, 0-9, underscore, and hyphen.
+    """
+    if client_id == "":
+        return "Client ID is required."
+
+    if not CLIENT_ID_PATTERN.fullmatch(client_id):
+        return (
+            "Client ID may only contain lowercase letters (a-z), numbers (0-9), "
+            "underscores (_), and hyphens (-)."
+        )
+
+    return None
 
 
 def load_uploaded_file(uploaded_file) -> pd.DataFrame:
@@ -1705,6 +1732,23 @@ def render_client_setup() -> dict:
     client_info_left, client_info_right = st.columns(2)
 
     with client_info_left:
+        raw_client_id = st.text_input(
+            "Client ID (required)",
+            value=saved_setup.get("client_id", ""),
+            placeholder="e.g. acme_ltd",
+            help=(
+                "Stable identifier for this client. Lowercase letters, numbers, "
+                "underscores, and hyphens only. Spaces become underscores."
+            ),
+        )
+        client_id = normalize_client_id(raw_client_id)
+        client_id_error = validate_client_id(client_id)
+
+        if client_id_error:
+            st.error(client_id_error)
+        elif client_id != raw_client_id:
+            st.caption(f"Client ID will be saved as: `{client_id}`")
+
         client_company_name = st.text_input(
             "Client Company Name",
             value=saved_setup.get("client_company_name", ""),
@@ -1831,6 +1875,7 @@ def render_client_setup() -> dict:
         )
 
     client_setup = {
+        "client_id": client_id,
         "client_company_name": client_company_name,
         "client_type": client_type,
         "jurisdiction": jurisdiction,
@@ -1887,6 +1932,11 @@ st.caption(
 client_setup = render_client_setup()
 
 st.divider()
+
+# A valid Client ID is required before any downstream workflow
+if validate_client_id(client_setup.get("client_id", "")) is not None:
+    st.error("Enter a valid Client ID in Client Setup to continue.")
+    st.stop()
 
 # ---------------------------------------------------------------------------
 # File upload
