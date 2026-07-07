@@ -238,6 +238,13 @@ NEEDS_REVIEW = "Needs Review"
 
 REVIEW_STATUSES = ["Pending", NEEDS_REVIEW, "Reviewed", "Query", "Approved"]
 
+# Notes markers for amount data quality and skipped journal rows
+NOTE_UNPARSEABLE_AMOUNT = "Unparseable amount"
+NOTE_SKIPPED_ZERO_AMOUNT = "Zero amount — no journal entry posted"
+NOTE_SKIPPED_UNPARSEABLE_AMOUNT = (
+    "No journal entry posted — original amount could not be parsed"
+)
+
 # Columns shown on the Transactions sheet in the Excel working paper
 TRANSACTIONS_EXPORT_COLUMNS = [
     "Transaction ID",
@@ -558,12 +565,21 @@ def series_from_mapping(raw_df: pd.DataFrame, selected_column: str, fill_value="
     return raw_df[selected_column]
 
 
-def clean_numeric_amount(value) -> float:
+def parse_amount_value(value) -> float | None:
     """
-    Safely convert a money value from uploads and spreadsheets to a number.
+    Parse a money value from uploads and spreadsheets.
 
-    Handles commas, spaces, currency symbols, and blank values.
-    Example: "1,230.00" becomes 1230.00
+    Returns:
+    - 0.0 for blank cells (a legitimate zero, not an error)
+    - the parsed number for valid values
+    - None for non-blank values that cannot be parsed (data quality issue)
+
+    Supported formats include:
+    - plain numbers and currency symbols: "€1,230.00"
+    - comma thousands: "1,230.00"
+    - parentheses negatives: "(500.00)"
+    - DR / CR suffixes: "500.00 DR" (negative), "500.00 CR" (positive)
+    - European-style numbers: "1.230,00"
     """
     if value is None:
         return 0.0
@@ -574,24 +590,69 @@ def clean_numeric_amount(value) -> float:
     except (TypeError, ValueError):
         pass
 
+    if isinstance(value, (int, float)):
+        return float(value)
+
     cleaned = str(value).strip()
     if cleaned == "" or cleaned.lower() in {"nan", "none"}:
         return 0.0
 
-    # Remove common currency symbols before converting to a number
+    negative = False
+
+    # Parentheses negatives: (500.00) → -500.00
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        negative = True
+        cleaned = cleaned[1:-1].strip()
+
+    # DR / CR suffixes: DR = money out (negative), CR = money in (positive)
+    upper = cleaned.upper()
+    if upper.endswith(("DR", "CR")) and len(cleaned) > 2:
+        if upper.endswith("DR"):
+            negative = True
+        cleaned = cleaned[:-2].strip()
+
+    # Remove common currency symbols and spacing before converting to a number
     for symbol in ["HK$", "CNY", "€", "£", "$", "¥"]:
         cleaned = cleaned.replace(symbol, "")
-
-    cleaned = cleaned.replace(",", "").strip()
+    cleaned = cleaned.replace(" ", "").strip()
 
     if cleaned == "":
-        return 0.0
+        return None
+
+    # Normalise thousands / decimal separators
+    if "." in cleaned and "," in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            # European style: dot thousands, comma decimal ("1.230,00")
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            # Anglo style: comma thousands ("1,230.00")
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        if re.fullmatch(r"[-+]?\d+,\d{1,2}", cleaned):
+            # Single decimal comma ("1230,50")
+            cleaned = cleaned.replace(",", ".")
+        else:
+            # Comma thousands ("1,230") and legacy fallback behaviour
+            cleaned = cleaned.replace(",", "")
 
     numeric_value = pd.to_numeric(cleaned, errors="coerce")
     if pd.isna(numeric_value):
-        return 0.0
+        return None
 
-    return float(numeric_value)
+    parsed = float(numeric_value)
+    return -parsed if negative else parsed
+
+
+def clean_numeric_amount(value) -> float:
+    """
+    Safely convert a money value to a float for sums and ledger maths.
+
+    Blank and unparseable values both return 0.0 so downstream numeric
+    behaviour is unchanged — use parse_amount_value() to detect genuinely
+    unparseable values as data quality issues.
+    """
+    parsed = parse_amount_value(value)
+    return 0.0 if parsed is None else parsed
 
 
 def clean_numeric_series(series: pd.Series) -> pd.Series:
@@ -605,6 +666,75 @@ def safe_numeric_series(raw_df: pd.DataFrame, selected_column: str) -> pd.Series
         return pd.Series([0.0] * len(raw_df), index=raw_df.index)
 
     return clean_numeric_series(raw_df[selected_column])
+
+
+def append_note(existing_note, new_note: str) -> str:
+    """Append a note to an existing Notes value without losing prior text."""
+    existing = "" if is_blank_value(existing_note) else str(existing_note).strip()
+    if not existing:
+        return new_note
+    if new_note in existing:
+        return existing
+    return f"{existing}; {new_note}"
+
+
+def detect_unparseable_amounts(
+    raw_data: pd.DataFrame,
+    column_by_field: dict[str, str],
+) -> list[dict]:
+    """
+    Find non-blank amount values that cannot be parsed in mapped columns.
+
+    column_by_field maps a field label (e.g. "Amount", "Money In") to the
+    selected upload column, using '(None)' for unmapped fields.
+
+    Returns one issue per bad cell:
+    {"field": label, "column": upload column, "file_row": Excel-style row
+    number including the header, "value": the original text}.
+    """
+    issues = []
+
+    for field_label, column in column_by_field.items():
+        if column == NONE_COLUMN:
+            continue
+
+        for position, value in enumerate(raw_data[column].tolist()):
+            if parse_amount_value(value) is None:
+                issues.append(
+                    {
+                        "field": field_label,
+                        "column": column,
+                        "file_row": position + 2,
+                        "value": str(value),
+                    }
+                )
+
+    return issues
+
+
+def flag_unparseable_amount_rows(
+    transactions: pd.DataFrame,
+    issues: list[dict],
+) -> pd.DataFrame:
+    """
+    Mark transactions whose amount values could not be parsed.
+
+    Affected rows keep their 0.00 amounts but are flagged Needs Review with
+    a note preserving the original value, so they never vanish silently.
+    """
+    updated = transactions.copy()
+
+    for issue in issues:
+        position = issue["file_row"] - 2
+        index = updated.index[position]
+        note = (
+            f"{NOTE_UNPARSEABLE_AMOUNT} '{issue['value']}' in "
+            f"{issue['field']} column — treated as 0.00"
+        )
+        updated.at[index, "Notes"] = append_note(updated.at[index, "Notes"], note)
+        updated.at[index, "Review Status"] = NEEDS_REVIEW
+
+    return updated
 
 
 def generate_transaction_ids(count: int) -> list[str]:
@@ -1078,12 +1208,20 @@ def generate_journal_entries(transactions: pd.DataFrame) -> tuple[pd.DataFrame, 
     journal_rows = []
     entry_number = 0
 
-    for _, row in updated.iterrows():
+    for index, row in updated.iterrows():
         amount = clean_numeric_amount(row["Amount"])
         account = resolve_account(row.get("Account", ""))
         gross_amount = round(abs(amount), 2)
 
         if gross_amount == 0:
+            # Skipped rows stay visible: mark unparseable-amount rows
+            # differently from legitimate zero-amount rows
+            existing_notes = "" if is_blank_value(row.get("Notes")) else str(row["Notes"])
+            if NOTE_UNPARSEABLE_AMOUNT in existing_notes:
+                skip_note = NOTE_SKIPPED_UNPARSEABLE_AMOUNT
+            else:
+                skip_note = NOTE_SKIPPED_ZERO_AMOUNT
+            updated.at[index, "Notes"] = append_note(row.get("Notes"), skip_note)
             continue
 
         entry_number += 1
@@ -2126,6 +2264,30 @@ if uploaded_file is not None:
             st.error(f"Mapping Library error: {error}")
             st.stop()
 
+        # Detect non-blank amount values that cannot be parsed — these must
+        # never silently become normal zero transactions
+        if amount_mode == AMOUNT_MODE_SINGLE:
+            amount_column_by_field = {"Amount": amount_column}
+        else:
+            amount_column_by_field = {
+                "Money In": money_in_column,
+                "Money Out": money_out_column,
+            }
+        amount_issues = detect_unparseable_amounts(raw_data, amount_column_by_field)
+
+        if amount_issues:
+            issue_lines = [
+                f"- {issue['field']} (upload column '{issue['column']}'), "
+                f"file row {issue['file_row']}: '{issue['value']}'"
+                for issue in amount_issues
+            ]
+            st.error(
+                f"Found {len(amount_issues)} amount value(s) that could not be parsed. "
+                "These rows are imported with amount 0.00, marked 'Needs Review', and "
+                "will not create journal entries until corrected at the source:\n\n"
+                + "\n".join(issue_lines)
+            )
+
         mapped_transactions = build_standardised_dataframe(
             raw_data=raw_data,
             date_column=date_column,
@@ -2140,6 +2302,7 @@ if uploaded_file is not None:
             money_out_column=money_out_column,
             client_setup=client_setup,
         )
+        mapped_transactions = flag_unparseable_amount_rows(mapped_transactions, amount_issues)
         # Exact mappings prefill blank Accounts before the keyword suggestions.
         # Applied only here — Review & Categorise reruns never reapply mappings.
         mapped_transactions = apply_exact_mappings(
