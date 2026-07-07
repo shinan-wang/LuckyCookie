@@ -27,6 +27,10 @@ VALID_ACTIVE_VALUES = {"Yes", "No"}
 # lowercase letters, numbers, underscore, and hyphen only.
 CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 
+# "Rule Applied" labels recorded when the mapping engine fills a blank Account
+RULE_APPLIED_CLIENT_MAPPING = "Client Mapping"
+RULE_APPLIED_GLOBAL_MAPPING = "Global Mapping"
+
 
 def normalize_description(value) -> str:
     """
@@ -297,8 +301,10 @@ def apply_exact_mappings(
     3. No mapping found — Account stays blank (no Suspense fallback)
 
     Matched WTB Codes are resolved to Account Names via the WTB Master.
-    Existing Account values are never overwritten, rows/columns/order are
-    preserved, and the input DataFrame is not modified.
+    When a blank Account is filled, "Rule Applied" (if present) records the
+    source: "Client Mapping" or "Global Mapping". Existing Account values
+    are never overwritten (and their Rule Applied values stay unchanged),
+    rows/columns/order are preserved, and the input DataFrame is not modified.
 
     Raises ValueError for an invalid client_id, or when a matched WTB Code
     cannot be resolved to an active WTB account.
@@ -345,12 +351,16 @@ def apply_exact_mappings(
             continue
         normalized = normalize_description(description)
 
+        rule_applied = RULE_APPLIED_CLIENT_MAPPING
         wtb_code = client_lookup.get(normalized)
         if wtb_code is None:
+            rule_applied = RULE_APPLIED_GLOBAL_MAPPING
             wtb_code = global_lookup.get(normalized)
         if wtb_code is None:
             continue
 
         mapped.at[index, "Account"] = resolve_account_name(wtb_code, description)
+        if "Rule Applied" in mapped.columns:
+            mapped.at[index, "Rule Applied"] = rule_applied
 
     return mapped

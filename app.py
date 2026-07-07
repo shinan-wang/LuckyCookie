@@ -7,7 +7,12 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from modules.mapping import apply_exact_mappings, load_mapping_library
+from modules.mapping import (
+    RULE_APPLIED_CLIENT_MAPPING,
+    RULE_APPLIED_GLOBAL_MAPPING,
+    apply_exact_mappings,
+    load_mapping_library,
+)
 from modules.trial_balance import load_wtb_master
 
 # ---------------------------------------------------------------------------
@@ -834,7 +839,11 @@ def apply_transaction_suggestions(transactions: pd.DataFrame) -> pd.DataFrame:
         if suggested_review_status and is_default_review_status(row.get("Review Status", "")):
             updated.at[index, "Review Status"] = suggested_review_status
 
-        updated.at[index, "Rule Applied"] = "Yes"
+        # Keep the mapping engine's source label when only Transaction Type
+        # was filled here — the Account itself came from the Mapping Library
+        current_rule = str(row.get("Rule Applied", "")).strip()
+        if current_rule not in {RULE_APPLIED_CLIENT_MAPPING, RULE_APPLIED_GLOBAL_MAPPING}:
+            updated.at[index, "Rule Applied"] = "Yes"
 
     return updated
 
