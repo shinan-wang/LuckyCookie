@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from modules.mapping import apply_exact_mappings, load_mapping_library
 from modules.trial_balance import load_wtb_master
 
 # ---------------------------------------------------------------------------
@@ -2109,6 +2110,13 @@ if uploaded_file is not None:
         type="primary",
         disabled=bool(missing_required_fields),
     ):
+        # Mapping Library errors must stop the workflow, never be ignored
+        try:
+            global_mapping, client_mapping = load_mapping_library(wtb_master=WTB_MASTER)
+        except ValueError as error:
+            st.error(f"Mapping Library error: {error}")
+            st.stop()
+
         mapped_transactions = build_standardised_dataframe(
             raw_data=raw_data,
             date_column=date_column,
@@ -2122,6 +2130,15 @@ if uploaded_file is not None:
             money_in_column=money_in_column,
             money_out_column=money_out_column,
             client_setup=client_setup,
+        )
+        # Exact mappings prefill blank Accounts before the keyword suggestions.
+        # Applied only here — Review & Categorise reruns never reapply mappings.
+        mapped_transactions = apply_exact_mappings(
+            mapped_transactions,
+            client_setup["client_id"],
+            global_mapping,
+            client_mapping,
+            WTB_MASTER,
         )
         mapped_transactions = apply_transaction_suggestions(mapped_transactions)
         mapped_transactions = apply_vat_rate_suggestions(mapped_transactions, client_setup)
