@@ -7,6 +7,14 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from modules.engagement import (
+    MANIFEST_FILENAME,
+    build_engagement_key,
+    list_engagements,
+    load_engagement,
+    resolve_engagement_dir,
+    save_engagement,
+)
 from modules.mapping import (
     RULE_APPLIED_CLIENT_MAPPING,
     RULE_APPLIED_GLOBAL_MAPPING,
@@ -1862,6 +1870,506 @@ def clear_reporting_results() -> None:
     st.session_state.trial_balance_validation = None
 
 
+def normalize_client_setup_dates(client_setup: dict) -> dict:
+    """Convert persisted ISO period dates back to date objects for the UI."""
+    setup = dict(client_setup)
+    for field in ("period_start", "period_end"):
+        value = setup.get(field)
+        if isinstance(value, str) and value:
+            setup[field] = date.fromisoformat(value)
+    return setup
+
+
+def clear_upload_session_state(session: dict) -> None:
+    """Remove raw upload state from the Streamlit session."""
+    session.pop("raw_data", None)
+    session.pop("uploaded_filename", None)
+
+
+def clear_derived_reporting_session_state(session: dict) -> None:
+    """Remove journal, GL, and TB outputs derived from prior work."""
+    session["journal_entries"] = None
+    session["general_ledger"] = None
+    session["trial_balance"] = None
+    session["trial_balance_validation"] = None
+
+
+def reset_session_for_new_engagement(session: dict) -> None:
+    """Clear the current in-session engagement without deleting saved files."""
+    session["client_setup"] = {}
+    session["standardised_transactions"] = None
+    session["manual_vat_transaction_ids"] = []
+    session["active_engagement_key"] = None
+    session["engagement_overwrite_key"] = None
+    session["confirm_new_engagement"] = False
+    clear_upload_session_state(session)
+    clear_derived_reporting_session_state(session)
+
+
+def apply_loaded_engagement_to_session(session: dict, loaded: dict) -> None:
+    """Replace the active session engagement with a saved snapshot."""
+    clear_upload_session_state(session)
+    clear_derived_reporting_session_state(session)
+    session["client_setup"] = normalize_client_setup_dates(loaded["client_setup"])
+    session["standardised_transactions"] = loaded["transactions"]
+    session["manual_vat_transaction_ids"] = list(loaded["manual_vat_transaction_ids"])
+    session["active_engagement_key"] = loaded["manifest"]["engagement_key"]
+    session["engagement_overwrite_key"] = None
+    session["confirm_new_engagement"] = False
+
+
+def build_engagement_display_label(record: dict) -> str:
+    """Build a human-readable saved engagement label for the selectbox."""
+    company = (record.get("client_company_name") or "").strip()
+    client_id = record.get("client_id", "")
+    period_start = record.get("period_start", "")
+    period_end = record.get("period_end", "")
+    saved_at = record.get("saved_at", "")
+
+    parts = []
+    if company:
+        parts.append(company)
+    parts.append(client_id)
+    parts.append(f"{period_start} to {period_end}")
+    if saved_at:
+        parts.append(f"saved {saved_at}")
+    return " — ".join(parts)
+
+
+def current_engagement_key_from_setup(client_setup: dict) -> str:
+    """Derive the engagement key from the current Client Setup values."""
+    return build_engagement_key(
+        client_setup["client_id"],
+        client_setup["period_start"],
+        client_setup["period_end"],
+    )
+
+
+def engagement_identity_changed(session: dict, client_setup: dict) -> bool:
+    """Return True when Client Setup no longer matches the loaded engagement key."""
+    active_key = session.get("active_engagement_key")
+    if not active_key:
+        return False
+
+    try:
+        return current_engagement_key_from_setup(client_setup) != active_key
+    except ValueError:
+        return True
+
+
+def engagement_snapshot_exists(
+    engagement_key: str,
+    storage_root: Path | str | None = None,
+) -> bool:
+    """Return True when a saved engagement snapshot already exists on disk."""
+    return (
+        resolve_engagement_dir(engagement_key, storage_root) / MANIFEST_FILENAME
+    ).exists()
+
+
+def can_save_engagement(client_setup: dict, transactions: pd.DataFrame | None) -> str | None:
+    """Return an error message when the current session cannot be saved."""
+    if validate_client_id(client_setup.get("client_id", "")) is not None:
+        return "Enter a valid Client ID before saving."
+
+    if transactions is None:
+        return "Apply column mapping or load an engagement before saving."
+
+    try:
+        current_engagement_key_from_setup(client_setup)
+    except ValueError as error:
+        return str(error)
+
+    return None
+
+
+def show_engagement_status_message() -> None:
+    """Show a one-time save/load/new engagement status message."""
+    message = st.session_state.pop("engagement_status_message", None)
+    if not message:
+        return
+
+    level, text = message
+    if level == "success":
+        st.success(text)
+    elif level == "error":
+        st.error(text)
+
+
+def render_saved_engagements(client_setup: dict) -> None:
+    """Show save, load, and new engagement controls near Client Setup."""
+    st.subheader("Saved Engagements")
+    st.write(
+        "Save reviewed work to reopen later, or load a previously saved engagement. "
+        "Journal entries, General Ledger, and Trial Balance are regenerated after loading."
+    )
+
+    show_engagement_status_message()
+
+    if st.session_state.get("engagement_overwrite_key"):
+        overwrite_key = st.session_state["engagement_overwrite_key"]
+        st.warning(
+            f"An engagement already exists at `{overwrite_key}`. "
+            "Confirm overwrite to replace the saved snapshot."
+        )
+        confirm_col, cancel_col = st.columns(2)
+        with confirm_col:
+            if st.button("Confirm Overwrite", key="confirm_overwrite_engagement"):
+                save_error = can_save_engagement(
+                    client_setup,
+                    st.session_state.get("standardised_transactions"),
+                )
+                if save_error:
+                    st.session_state.engagement_status_message = ("error", save_error)
+                else:
+                    try:
+                        engagement_key = save_engagement(
+                            client_setup,
+                            st.session_state.standardised_transactions,
+                            manual_vat_transaction_ids=st.session_state.get(
+                                "manual_vat_transaction_ids", []
+                            ),
+                        )
+                        st.session_state.active_engagement_key = engagement_key
+                        st.session_state.engagement_overwrite_key = None
+                        st.session_state.engagement_status_message = (
+                            "success",
+                            f"Saved engagement `{engagement_key}`.",
+                        )
+                    except (ValueError, OSError) as error:
+                        st.session_state.engagement_status_message = (
+                            "error",
+                            f"Could not save engagement: {error}",
+                        )
+                st.rerun()
+        with cancel_col:
+            if st.button("Cancel Save", key="cancel_overwrite_engagement"):
+                st.session_state.engagement_overwrite_key = None
+                st.rerun()
+        return
+
+    if st.session_state.get("confirm_new_engagement"):
+        st.warning(
+            "Starting a new engagement will clear the current session work. "
+            "Saved engagement files on disk are not deleted."
+        )
+        confirm_col, cancel_col = st.columns(2)
+        with confirm_col:
+            if st.button("Confirm New Engagement", key="confirm_new_engagement"):
+                reset_session_for_new_engagement(st.session_state)
+                st.session_state.engagement_status_message = (
+                    "success",
+                    "Started a new engagement.",
+                )
+                st.rerun()
+        with cancel_col:
+            if st.button("Cancel New Engagement", key="cancel_new_engagement"):
+                st.session_state.confirm_new_engagement = False
+                st.rerun()
+        return
+
+    try:
+        saved_records = list_engagements()
+    except OSError as error:
+        st.error(f"Could not list saved engagements: {error}")
+        saved_records = []
+
+    label_by_key = {
+        record["engagement_key"]: build_engagement_display_label(record)
+        for record in saved_records
+    }
+    engagement_keys = [record["engagement_key"] for record in saved_records]
+
+    save_error = can_save_engagement(
+        client_setup,
+        st.session_state.get("standardised_transactions"),
+    )
+
+    load_col, new_col, save_col = st.columns(3)
+
+    with load_col:
+        selected_key = st.selectbox(
+            "Saved engagement",
+            options=[""] + engagement_keys,
+            format_func=lambda key: label_by_key.get(key, "Select a saved engagement")
+            if key
+            else "Select a saved engagement",
+        )
+        if st.button("Load Engagement", key="load_engagement"):
+            if not selected_key:
+                st.error("Select a saved engagement to load.")
+            else:
+                try:
+                    loaded = load_engagement(selected_key)
+                    apply_loaded_engagement_to_session(st.session_state, loaded)
+                    st.session_state.engagement_status_message = (
+                        "success",
+                        f"Loaded engagement `{selected_key}`.",
+                    )
+                    st.rerun()
+                except (ValueError, OSError, FileNotFoundError) as error:
+                    st.error(f"Could not load engagement: {error}")
+
+    with new_col:
+        if st.button("New Engagement", key="new_engagement"):
+            if st.session_state.get("standardised_transactions") is not None:
+                st.session_state.confirm_new_engagement = True
+                st.rerun()
+            else:
+                reset_session_for_new_engagement(st.session_state)
+                st.session_state.engagement_status_message = (
+                    "success",
+                    "Started a new engagement.",
+                )
+                st.rerun()
+
+    with save_col:
+        if st.button(
+            "Save Engagement",
+            key="save_engagement",
+            disabled=save_error is not None,
+        ):
+            try:
+                engagement_key = current_engagement_key_from_setup(client_setup)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                if engagement_snapshot_exists(engagement_key):
+                    st.session_state.engagement_overwrite_key = engagement_key
+                    st.rerun()
+                else:
+                    try:
+                        saved_key = save_engagement(
+                            client_setup,
+                            st.session_state.standardised_transactions,
+                            manual_vat_transaction_ids=st.session_state.get(
+                                "manual_vat_transaction_ids", []
+                            ),
+                        )
+                        st.session_state.active_engagement_key = saved_key
+                        st.session_state.engagement_status_message = (
+                            "success",
+                            f"Saved engagement `{saved_key}`.",
+                        )
+                        st.rerun()
+                    except (ValueError, OSError) as error:
+                        st.error(f"Could not save engagement: {error}")
+
+    if save_error:
+        st.caption(save_error)
+
+    active_key = st.session_state.get("active_engagement_key")
+    if active_key:
+        st.caption(f"Active engagement key: `{active_key}`")
+
+
+def show_engagement_identity_warning(client_setup: dict) -> None:
+    """Warn when Client Setup no longer matches the loaded engagement identity."""
+    if engagement_identity_changed(st.session_state, client_setup):
+        st.warning(
+            "Client ID or accounting period has changed since this engagement was loaded "
+            "or last saved. Saving will create or target a different engagement."
+        )
+
+
+def render_review_and_reporting(client_setup: dict) -> None:
+    """Show review, journal generation, reporting, and export for current transactions."""
+    st.subheader("Step 3 — Review & Categorise Transactions")
+    st.write(
+        "Edit transaction type, account, VAT rate, and notes in the table below. "
+        "Blank transaction type and account are auto-suggested from Description and Vendor. "
+        "VAT Rate is suggested from account and transaction type. "
+        "VAT Amount and Net Amount are calculated automatically."
+    )
+
+    transaction_vat_rates = get_vat_rate_options(
+        client_setup["jurisdiction"],
+        client_setup["vat_registered"],
+    )
+    transaction_vat_rate_options = (
+        transaction_vat_rates
+        if "" in transaction_vat_rates
+        else [""] + transaction_vat_rates
+    )
+
+    editor_disabled_columns = [
+        column
+        for column in EDITOR_VISIBLE_COLUMNS
+        if column not in EDITABLE_TRANSACTION_COLUMNS
+    ]
+
+    # Suggest transaction type, account, and VAT rate before showing the editor
+    transactions_for_editor = apply_transaction_suggestions(
+        st.session_state.standardised_transactions.copy()
+    )
+    transactions_for_editor = apply_vat_rate_suggestions(
+        transactions_for_editor,
+        client_setup,
+    )
+    editor_data = prepare_transactions_for_editor(
+        transactions_for_editor,
+        vat_rate_options=transaction_vat_rate_options,
+    )
+
+    edited_visible = st.data_editor(
+        editor_data,
+        num_rows="fixed",
+        use_container_width=True,
+        disabled=editor_disabled_columns,
+        column_config={
+            "Vendor / Customer": st.column_config.TextColumn("Vendor / Customer"),
+            "Invoice Number": st.column_config.TextColumn("Invoice Number"),
+            "Reference": st.column_config.TextColumn("Reference"),
+            "Transaction Type": st.column_config.SelectboxColumn(
+                "Transaction Type",
+                options=TRANSACTION_TYPE_OPTIONS,
+                required=False,
+            ),
+            "Account": st.column_config.SelectboxColumn(
+                "Account",
+                options=ACCOUNT_OPTIONS,
+                required=False,
+            ),
+            "VAT Rate": st.column_config.SelectboxColumn(
+                "VAT Rate",
+                options=transaction_vat_rate_options,
+                required=False,
+            ),
+            "VAT Amount": st.column_config.NumberColumn("VAT Amount", format="%.2f"),
+            "Net Amount": st.column_config.NumberColumn("Net Amount", format="%.2f"),
+            "Bank Balance": st.column_config.NumberColumn("Bank Balance", format="%.2f"),
+            "Review Status": st.column_config.SelectboxColumn(
+                "Review Status",
+                options=REVIEW_STATUSES,
+                required=False,
+            ),
+            "Rule Applied": st.column_config.TextColumn("Rule Applied"),
+            "Notes": st.column_config.TextColumn("Notes"),
+        },
+    )
+
+    edited_transactions = apply_edited_transactions(
+        transactions_for_editor,
+        edited_visible,
+    )
+
+    # Remember manual VAT Rate changes before re-applying suggestions
+    track_manual_vat_edits(transactions_for_editor, edited_transactions)
+
+    # Suggest transaction type and account only where the user has not chosen values yet
+    edited_transactions = apply_transaction_suggestions(edited_transactions)
+    edited_transactions = apply_vat_rate_suggestions(
+        edited_transactions,
+        client_setup,
+    )
+
+    # Recalculate VAT amounts from the current VAT Rate on each row
+    transactions_with_vat = calculate_vat_amounts(edited_transactions)
+
+    # Keep posting accounts on transactions after journal entries have been generated
+    if st.session_state.get("journal_entries") is not None:
+        transactions_with_vat = apply_posting_accounts(transactions_with_vat)
+
+    st.session_state.standardised_transactions = transactions_with_vat
+
+    show_transaction_metrics(transactions_with_vat, client_setup)
+
+    if st.button("Generate Journal Entries"):
+        updated_transactions, journal_entries = generate_journal_entries(
+            transactions_with_vat
+        )
+        st.session_state.standardised_transactions = updated_transactions
+        st.session_state.journal_entries = journal_entries
+        clear_reporting_results()
+        st.success(
+            f"Generated {journal_entries['Entry No.'].nunique()} journal entries "
+            f"({len(journal_entries)} lines)."
+        )
+
+    if st.session_state.get("journal_entries") is not None:
+        st.subheader("Journal Entries")
+        st.dataframe(
+            st.session_state.journal_entries,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        if st.button("Generate General Ledger"):
+            st.session_state.general_ledger = generate_general_ledger(
+                st.session_state.journal_entries
+            )
+            st.session_state.trial_balance = None
+            st.session_state.trial_balance_validation = None
+            st.success(
+                f"Generated General Ledger with "
+                f"{len(st.session_state.general_ledger)} lines."
+            )
+
+    if st.session_state.get("general_ledger") is not None:
+        st.subheader("General Ledger")
+        st.dataframe(
+            st.session_state.general_ledger,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        if st.button("Generate Trial Balance"):
+            try:
+                st.session_state.trial_balance = generate_trial_balance(
+                    st.session_state.general_ledger
+                )
+            except ValueError as error:
+                st.session_state.trial_balance = None
+                st.session_state.trial_balance_validation = None
+                st.error(f"Trial Balance generation stopped: {error}")
+            else:
+                st.session_state.trial_balance_validation = validate_trial_balance(
+                    st.session_state.trial_balance
+                )
+                st.success(
+                    f"Generated Trial Balance with "
+                    f"{len(st.session_state.trial_balance)} accounts."
+                )
+
+    if st.session_state.get("trial_balance") is not None:
+        st.subheader("Trial Balance")
+        st.dataframe(
+            st.session_state.trial_balance,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        show_trial_balance_validation(
+            st.session_state.trial_balance_validation,
+            client_setup,
+        )
+
+        st.subheader("Export Working Paper")
+        st.write(
+            f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
+            f"({client_setup.get('currency', '')})."
+        )
+
+        if st.button("Export Excel"):
+            try:
+                transactions_for_export = calculate_vat_amounts(
+                    st.session_state.standardised_transactions
+                )
+                st.session_state.standardised_transactions = transactions_for_export
+
+                output_path = export_to_excel(
+                    transactions_for_export,
+                    st.session_state.journal_entries,
+                    st.session_state.general_ledger,
+                    st.session_state.trial_balance,
+                    st.session_state.trial_balance_validation,
+                    client_setup=client_setup,
+                )
+                st.success(f"Exported to `{output_path}`")
+            except Exception as error:
+                st.error(f"Export failed: {error}")
+
+
 def render_client_setup() -> dict:
     """Show Step 0 and return the current client engagement settings."""
     st.subheader("Step 0 — Client Setup")
@@ -1870,7 +2378,7 @@ def render_client_setup() -> dict:
         "These settings drive currency, VAT options, and the export summary."
     )
 
-    saved_setup = st.session_state.client_setup
+    saved_setup = normalize_client_setup_dates(st.session_state.client_setup or {})
 
     # -----------------------------------------------------------------------
     # A. Client Information
@@ -2071,6 +2579,14 @@ st.set_page_config(
 
 if "client_setup" not in st.session_state:
     st.session_state.client_setup = {}
+if "active_engagement_key" not in st.session_state:
+    st.session_state.active_engagement_key = None
+if "engagement_overwrite_key" not in st.session_state:
+    st.session_state.engagement_overwrite_key = None
+if "confirm_new_engagement" not in st.session_state:
+    st.session_state.confirm_new_engagement = False
+if "manual_vat_transaction_ids" not in st.session_state:
+    st.session_state.manual_vat_transaction_ids = []
 
 st.title("🍪 Lucky Cookie Bookkeeper")
 st.caption(
@@ -2078,6 +2594,8 @@ st.caption(
 )
 
 client_setup = render_client_setup()
+render_saved_engagements(client_setup)
+show_engagement_identity_warning(client_setup)
 
 st.divider()
 
@@ -2317,204 +2835,11 @@ if uploaded_file is not None:
         st.session_state.standardised_transactions = calculate_vat_amounts(mapped_transactions)
         st.session_state.manual_vat_transaction_ids = []
         st.session_state.journal_entries = None
+        st.session_state.active_engagement_key = None
         clear_reporting_results()
         st.success("Column mapping applied. Review the standardised transactions below.")
 
-    if st.session_state.get("standardised_transactions") is not None:
-        st.subheader("Step 3 — Review & Categorise Transactions")
-        st.write(
-            "Edit transaction type, account, VAT rate, and notes in the table below. "
-            "Blank transaction type and account are auto-suggested from Description and Vendor. "
-            "VAT Rate is suggested from account and transaction type. "
-            "VAT Amount and Net Amount are calculated automatically."
-        )
-
-        transaction_vat_rates = get_vat_rate_options(
-            client_setup["jurisdiction"],
-            client_setup["vat_registered"],
-        )
-        transaction_vat_rate_options = (
-            transaction_vat_rates
-            if "" in transaction_vat_rates
-            else [""] + transaction_vat_rates
-        )
-
-        editor_disabled_columns = [
-            column
-            for column in EDITOR_VISIBLE_COLUMNS
-            if column not in EDITABLE_TRANSACTION_COLUMNS
-        ]
-
-        # Suggest transaction type, account, and VAT rate before showing the editor
-        transactions_for_editor = apply_transaction_suggestions(
-            st.session_state.standardised_transactions.copy()
-        )
-        transactions_for_editor = apply_vat_rate_suggestions(
-            transactions_for_editor,
-            client_setup,
-        )
-        editor_data = prepare_transactions_for_editor(
-            transactions_for_editor,
-            vat_rate_options=transaction_vat_rate_options,
-        )
-
-        edited_visible = st.data_editor(
-            editor_data,
-            num_rows="fixed",
-            use_container_width=True,
-            disabled=editor_disabled_columns,
-            column_config={
-                "Vendor / Customer": st.column_config.TextColumn("Vendor / Customer"),
-                "Invoice Number": st.column_config.TextColumn("Invoice Number"),
-                "Reference": st.column_config.TextColumn("Reference"),
-                "Transaction Type": st.column_config.SelectboxColumn(
-                    "Transaction Type",
-                    options=TRANSACTION_TYPE_OPTIONS,
-                    required=False,
-                ),
-                "Account": st.column_config.SelectboxColumn(
-                    "Account",
-                    options=ACCOUNT_OPTIONS,
-                    required=False,
-                ),
-                "VAT Rate": st.column_config.SelectboxColumn(
-                    "VAT Rate",
-                    options=transaction_vat_rate_options,
-                    required=False,
-                ),
-                "VAT Amount": st.column_config.NumberColumn("VAT Amount", format="%.2f"),
-                "Net Amount": st.column_config.NumberColumn("Net Amount", format="%.2f"),
-                "Bank Balance": st.column_config.NumberColumn("Bank Balance", format="%.2f"),
-                "Review Status": st.column_config.SelectboxColumn(
-                    "Review Status",
-                    options=REVIEW_STATUSES,
-                    required=False,
-                ),
-                "Rule Applied": st.column_config.TextColumn("Rule Applied"),
-                "Notes": st.column_config.TextColumn("Notes"),
-            },
-        )
-
-        edited_transactions = apply_edited_transactions(
-            transactions_for_editor,
-            edited_visible,
-        )
-
-        # Remember manual VAT Rate changes before re-applying suggestions
-        track_manual_vat_edits(transactions_for_editor, edited_transactions)
-
-        # Suggest transaction type and account only where the user has not chosen values yet
-        edited_transactions = apply_transaction_suggestions(edited_transactions)
-        edited_transactions = apply_vat_rate_suggestions(
-            edited_transactions,
-            client_setup,
-        )
-
-        # Recalculate VAT amounts from the current VAT Rate on each row
-        transactions_with_vat = calculate_vat_amounts(edited_transactions)
-
-        # Keep posting accounts on transactions after journal entries have been generated
-        if st.session_state.get("journal_entries") is not None:
-            transactions_with_vat = apply_posting_accounts(transactions_with_vat)
-
-        st.session_state.standardised_transactions = transactions_with_vat
-
-        show_transaction_metrics(transactions_with_vat, client_setup)
-
-        if st.button("Generate Journal Entries"):
-            updated_transactions, journal_entries = generate_journal_entries(
-                transactions_with_vat
-            )
-            st.session_state.standardised_transactions = updated_transactions
-            st.session_state.journal_entries = journal_entries
-            clear_reporting_results()
-            st.success(
-                f"Generated {journal_entries['Entry No.'].nunique()} journal entries "
-                f"({len(journal_entries)} lines)."
-            )
-
-        if st.session_state.get("journal_entries") is not None:
-            st.subheader("Journal Entries")
-            st.dataframe(
-                st.session_state.journal_entries,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            if st.button("Generate General Ledger"):
-                st.session_state.general_ledger = generate_general_ledger(
-                    st.session_state.journal_entries
-                )
-                st.session_state.trial_balance = None
-                st.session_state.trial_balance_validation = None
-                st.success(
-                    f"Generated General Ledger with "
-                    f"{len(st.session_state.general_ledger)} lines."
-                )
-
-        if st.session_state.get("general_ledger") is not None:
-            st.subheader("General Ledger")
-            st.dataframe(
-                st.session_state.general_ledger,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            if st.button("Generate Trial Balance"):
-                try:
-                    st.session_state.trial_balance = generate_trial_balance(
-                        st.session_state.general_ledger
-                    )
-                except ValueError as error:
-                    st.session_state.trial_balance = None
-                    st.session_state.trial_balance_validation = None
-                    st.error(f"Trial Balance generation stopped: {error}")
-                else:
-                    st.session_state.trial_balance_validation = validate_trial_balance(
-                        st.session_state.trial_balance
-                    )
-                    st.success(
-                        f"Generated Trial Balance with "
-                        f"{len(st.session_state.trial_balance)} accounts."
-                    )
-
-        if st.session_state.get("trial_balance") is not None:
-            st.subheader("Trial Balance")
-            st.dataframe(
-                st.session_state.trial_balance,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            show_trial_balance_validation(
-                st.session_state.trial_balance_validation,
-                client_setup,
-            )
-
-            st.subheader("Export Working Paper")
-            st.write(
-                f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
-                f"({client_setup.get('currency', '')})."
-            )
-
-            if st.button("Export Excel"):
-                try:
-                    transactions_for_export = calculate_vat_amounts(
-                        st.session_state.standardised_transactions
-                    )
-                    st.session_state.standardised_transactions = transactions_for_export
-
-                    output_path = export_to_excel(
-                        transactions_for_export,
-                        st.session_state.journal_entries,
-                        st.session_state.general_ledger,
-                        st.session_state.trial_balance,
-                        st.session_state.trial_balance_validation,
-                        client_setup=client_setup,
-                    )
-                    st.success(f"Exported to `{output_path}`")
-                except Exception as error:
-                    st.error(f"Export failed: {error}")
-
-else:
+if st.session_state.get("standardised_transactions") is not None:
+    render_review_and_reporting(client_setup)
+elif uploaded_file is None:
     st.info("Complete Client Setup above, then upload a CSV or Excel file to get started.")
