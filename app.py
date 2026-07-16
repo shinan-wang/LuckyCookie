@@ -1,12 +1,20 @@
 """Lucky Cookie — personal AI bookkeeping application (v0.1 Bookkeeper MVP)."""
 
+import os
 import re
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 
+from modules.ai_review import (
+    AI_CONFIRMED_RULE,
+    ClassificationProposal,
+    apply_confirmed_classification,
+    select_unresolved_transactions,
+)
 from modules.engagement import (
     MANIFEST_FILENAME,
     build_engagement_key,
@@ -16,10 +24,17 @@ from modules.engagement import (
     save_engagement,
 )
 from modules.mapping import (
+    MappingConflictError,
     RULE_APPLIED_CLIENT_MAPPING,
     RULE_APPLIED_GLOBAL_MAPPING,
     apply_exact_mappings,
+    ensure_runtime_mapping_library,
     load_mapping_library,
+    remember_client_mapping,
+)
+from modules.openai_service import (
+    OpenAIClassificationError,
+    classify_unresolved_transactions,
 )
 from modules.trial_balance import load_wtb_master
 
@@ -28,6 +43,7 @@ from modules.trial_balance import load_wtb_master
 # ---------------------------------------------------------------------------
 
 EXPORT_DIR = Path("exports/excel")
+AI_CLASSIFICATION_BATCH_SIZE = 25
 NONE_COLUMN = "(None)"
 NO_VAT = "No VAT"
 
@@ -1861,6 +1877,16 @@ def clear_mapped_results() -> None:
     st.session_state.trial_balance = None
     st.session_state.trial_balance_validation = None
     st.session_state.manual_vat_transaction_ids = []
+    clear_ai_classification_state(st.session_state)
+
+
+def clear_ai_classification_state(session: Any) -> None:
+    """Clear unconfirmed AI proposals without touching transaction data."""
+    session["ai_classification_proposals"] = []
+    session["ai_classification_client_id"] = None
+    session["ai_classification_generation"] = session.get(
+        "ai_classification_generation", 0
+    ) + 1
 
 
 def clear_reporting_results() -> None:
@@ -1902,6 +1928,7 @@ def reset_session_for_new_engagement(session: dict) -> None:
     session["active_engagement_key"] = None
     session["engagement_overwrite_key"] = None
     session["confirm_new_engagement"] = False
+    clear_ai_classification_state(session)
     clear_upload_session_state(session)
     clear_derived_reporting_session_state(session)
 
@@ -1916,6 +1943,7 @@ def apply_loaded_engagement_to_session(session: dict, loaded: dict) -> None:
     session["active_engagement_key"] = loaded["manifest"]["engagement_key"]
     session["engagement_overwrite_key"] = None
     session["confirm_new_engagement"] = False
+    clear_ai_classification_state(session)
 
 
 def build_engagement_display_label(record: dict) -> str:
@@ -2000,7 +2028,7 @@ def render_saved_engagements(client_setup: dict) -> None:
     """Show save, load, and new engagement controls near Client Setup."""
     st.subheader("Saved Engagements")
     st.write(
-        "Save reviewed work to reopen later, or load a previously saved engagement. "
+        "Save current work to reopen later, or load a previously saved engagement. "
         "Journal entries, General Ledger, and Trial Balance are regenerated after loading."
     )
 
@@ -2172,6 +2200,242 @@ def show_engagement_identity_warning(client_setup: dict) -> None:
         )
 
 
+def configured_openai_api_key() -> str | None:
+    """Return an API key from the environment or ignored Streamlit secrets."""
+    environment_key = os.getenv("OPENAI_API_KEY")
+    if environment_key:
+        return environment_key
+    try:
+        secret_key = st.secrets.get("OPENAI_API_KEY")
+    except Exception:
+        return None
+    return str(secret_key) if secret_key else None
+
+
+def show_unresolved_work_warning(
+    transactions: pd.DataFrame,
+    *,
+    before_action: str,
+) -> int:
+    """Warn that unresolved work is neither complete nor audit-ready."""
+    unresolved_count = int(
+        transactions["Account"].apply(is_unassigned_account).sum()
+    )
+    if unresolved_count:
+        st.warning(
+            f"{unresolved_count} unresolved or Suspense transaction(s) remain. "
+            "This engagement is not complete or audit-ready. Review these rows "
+            f"before {before_action}."
+        )
+    return unresolved_count
+
+
+def render_ai_classification_review(
+    transactions: pd.DataFrame,
+    client_setup: dict,
+    vat_options: list[str],
+) -> pd.DataFrame:
+    """Render unresolved-only AI proposals and apply human-confirmed choices."""
+    st.subheader("AI Classification Proposals")
+    unresolved = select_unresolved_transactions(transactions)
+    if unresolved.empty:
+        clear_ai_classification_state(st.session_state)
+        st.info("No unresolved transactions are eligible for AI classification.")
+        return transactions
+
+    st.caption(
+        "AI processes unresolved rows only. Suggestions do not change transactions "
+        "until you confirm them, and VAT amounts remain deterministically calculated."
+    )
+    batch = unresolved.head(AI_CLASSIFICATION_BATCH_SIZE)
+    if len(unresolved) > len(batch):
+        st.caption(
+            f"The next {len(batch)} of {len(unresolved)} unresolved transactions "
+            "will be classified in this batch."
+        )
+
+    if st.button("Classify unresolved with AI", key="classify_unresolved_with_ai"):
+        try:
+            with st.spinner("Preparing classification proposals..."):
+                proposals = classify_unresolved_transactions(
+                    batch,
+                    client_setup=client_setup,
+                    wtb_master=WTB_MASTER,
+                    transaction_types=TRANSACTION_TYPES,
+                    vat_options=vat_options,
+                    api_key=configured_openai_api_key(),
+                )
+        except OpenAIClassificationError as error:
+            st.error(str(error))
+        else:
+            st.session_state.ai_classification_proposals = [
+                proposal.to_dict() for proposal in proposals
+            ]
+            st.session_state.ai_classification_client_id = client_setup.get("client_id")
+            st.session_state.ai_classification_generation = st.session_state.get(
+                "ai_classification_generation", 0
+            ) + 1
+            st.rerun()
+
+    if (
+        st.session_state.get("ai_classification_client_id")
+        not in {None, client_setup.get("client_id")}
+    ):
+        clear_ai_classification_state(st.session_state)
+        st.warning("Client details changed, so prior AI proposals were discarded.")
+        return transactions
+
+    stored = st.session_state.get("ai_classification_proposals", [])
+    if not stored:
+        return transactions
+
+    proposals = [ClassificationProposal(**values) for values in stored]
+    proposal_by_id = {proposal.transaction_id: proposal for proposal in proposals}
+    account_name_by_code = dict(zip(WTB_MASTER["Code"], WTB_MASTER["Account Name"]))
+    current_by_id = {
+        str(row.get("Transaction ID")): row for _, row in transactions.iterrows()
+    }
+    review_rows = []
+    for proposal in proposals:
+        current = current_by_id.get(proposal.transaction_id)
+        if current is None:
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
+        review_rows.append(
+            {
+                "Confirm": False,
+                "Remember for client": False,
+                "Overwrite mapping": False,
+                "Transaction ID": proposal.transaction_id,
+                "Description": current.get("Description", ""),
+                "AI Status": proposal.status,
+                "Account": account_name_by_code.get(
+                    proposal.suggested_wtb_code, ""
+                ),
+                "Transaction Type": proposal.suggested_transaction_type or "",
+                "VAT Rate": proposal.suggested_vat_rate or "",
+                "Confidence": proposal.confidence,
+                "Reason": proposal.reason,
+            }
+        )
+
+    review_frame = pd.DataFrame(review_rows)
+    editable_columns = {
+        "Confirm",
+        "Remember for client",
+        "Overwrite mapping",
+        "Account",
+        "Transaction Type",
+        "VAT Rate",
+    }
+    reviewed = st.data_editor(
+        review_frame,
+        key=(
+            "ai_classification_review_"
+            f"{st.session_state.get('ai_classification_generation', 0)}"
+        ),
+        num_rows="fixed",
+        use_container_width=True,
+        disabled=[
+            column for column in review_frame.columns if column not in editable_columns
+        ],
+        column_config={
+            "Confirm": st.column_config.CheckboxColumn("Confirm"),
+            "Remember for client": st.column_config.CheckboxColumn(
+                "Remember for client"
+            ),
+            "Overwrite mapping": st.column_config.CheckboxColumn(
+                "Overwrite mapping",
+                help="Explicitly replace a conflicting client mapping.",
+            ),
+            "Account": st.column_config.SelectboxColumn(
+                "Account", options=ACCOUNT_OPTIONS, required=False
+            ),
+            "Transaction Type": st.column_config.SelectboxColumn(
+                "Transaction Type", options=TRANSACTION_TYPE_OPTIONS, required=False
+            ),
+            "VAT Rate": st.column_config.SelectboxColumn(
+                "VAT Rate", options=[""] + vat_options, required=False
+            ),
+        },
+    )
+
+    if st.button("Apply confirmed AI proposals", key="apply_confirmed_ai_proposals"):
+        updated = transactions.copy()
+        manual_vat_ids = set(st.session_state.get("manual_vat_transaction_ids", []))
+        applied_count = 0
+        errors = []
+
+        for _, reviewed_row in reviewed.iterrows():
+            if not bool(reviewed_row["Confirm"]):
+                continue
+            transaction_id = str(reviewed_row["Transaction ID"])
+            proposal = proposal_by_id[transaction_id]
+            account_name = str(reviewed_row["Account"] or "").strip()
+            wtb_code = WTB_CODE_BY_ACCOUNT.get(account_name, "")
+            remember = bool(reviewed_row["Remember for client"])
+            rule_applied = RULE_APPLIED_CLIENT_MAPPING if remember else AI_CONFIRMED_RULE
+
+            try:
+                candidate = apply_confirmed_classification(
+                    updated,
+                    proposal,
+                    final_wtb_code=wtb_code,
+                    final_transaction_type=str(
+                        reviewed_row["Transaction Type"] or ""
+                    ).strip(),
+                    final_vat_rate=str(reviewed_row["VAT Rate"] or "").strip(),
+                    wtb_master=WTB_MASTER,
+                    transaction_types=set(TRANSACTION_TYPES),
+                    vat_options=set(vat_options),
+                    rule_applied=rule_applied,
+                )
+                if remember:
+                    transaction_row = candidate.loc[
+                        candidate["Transaction ID"].astype(str) == transaction_id
+                    ].iloc[0]
+                    runtime_mapping_path = ensure_runtime_mapping_library(
+                        wtb_master=WTB_MASTER
+                    )
+                    remember_client_mapping(
+                        client_setup["client_id"],
+                        str(transaction_row["Description"]),
+                        wtb_code,
+                        path=runtime_mapping_path,
+                        wtb_master=WTB_MASTER,
+                        overwrite=bool(reviewed_row["Overwrite mapping"]),
+                    )
+            except (ValueError, OSError, MappingConflictError) as error:
+                errors.append(f"{transaction_id}: {error}")
+                continue
+
+            updated = candidate
+            matching_index = updated.index[
+                updated["Transaction ID"].astype(str) == transaction_id
+            ][0]
+            updated.at[matching_index, "Notes"] = append_note(
+                updated.at[matching_index, "Notes"],
+                "AI proposal confirmed by human.",
+            )
+            manual_vat_ids.add(transaction_id)
+            applied_count += 1
+
+        for error_message in errors:
+            st.error(error_message)
+        if applied_count:
+            updated = calculate_vat_amounts(updated)
+            st.session_state.standardised_transactions = updated
+            st.session_state.manual_vat_transaction_ids = list(manual_vat_ids)
+            st.session_state.journal_entries = None
+            clear_reporting_results()
+            clear_ai_classification_state(st.session_state)
+            st.success(f"Applied {applied_count} human-confirmed classification(s).")
+            st.rerun()
+
+    return transactions
+
+
 def render_review_and_reporting(client_setup: dict) -> None:
     """Show review, journal generation, reporting, and export for current transactions."""
     st.subheader("Step 3 — Review & Categorise Transactions")
@@ -2272,8 +2536,18 @@ def render_review_and_reporting(client_setup: dict) -> None:
 
     st.session_state.standardised_transactions = transactions_with_vat
 
+    transactions_with_vat = render_ai_classification_review(
+        transactions_with_vat,
+        client_setup,
+        transaction_vat_rates,
+    )
+
     show_transaction_metrics(transactions_with_vat, client_setup)
 
+    show_unresolved_work_warning(
+        transactions_with_vat,
+        before_action="generating journals",
+    )
     if st.button("Generate Journal Entries"):
         updated_transactions, journal_entries = generate_journal_entries(
             transactions_with_vat
@@ -2350,6 +2624,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
             f"({client_setup.get('currency', '')})."
         )
 
+        show_unresolved_work_warning(
+            st.session_state.standardised_transactions,
+            before_action="exporting working papers",
+        )
         if st.button("Export Excel"):
             try:
                 transactions_for_export = calculate_vat_amounts(
@@ -2587,6 +2865,12 @@ if "confirm_new_engagement" not in st.session_state:
     st.session_state.confirm_new_engagement = False
 if "manual_vat_transaction_ids" not in st.session_state:
     st.session_state.manual_vat_transaction_ids = []
+if "ai_classification_proposals" not in st.session_state:
+    st.session_state.ai_classification_proposals = []
+if "ai_classification_client_id" not in st.session_state:
+    st.session_state.ai_classification_client_id = None
+if "ai_classification_generation" not in st.session_state:
+    st.session_state.ai_classification_generation = 0
 
 st.title("🍪 Lucky Cookie Bookkeeper")
 st.caption(
@@ -2777,8 +3061,14 @@ if uploaded_file is not None:
     ):
         # Mapping Library errors must stop the workflow, never be ignored
         try:
-            global_mapping, client_mapping = load_mapping_library(wtb_master=WTB_MASTER)
-        except ValueError as error:
+            mapping_library_path = ensure_runtime_mapping_library(
+                wtb_master=WTB_MASTER
+            )
+            global_mapping, client_mapping = load_mapping_library(
+                mapping_library_path,
+                wtb_master=WTB_MASTER,
+            )
+        except (ValueError, OSError) as error:
             st.error(f"Mapping Library error: {error}")
             st.stop()
 
