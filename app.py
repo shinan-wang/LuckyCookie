@@ -150,13 +150,33 @@ JURISDICTION_CURRENCIES = {
 
 CURRENCY_OPTIONS = list(JURISDICTION_CURRENCIES.values())
 
-# Excel number formats matched to each currency label
+# Excel values stay numeric and symbol-free; headers identify the selected currency.
 EXCEL_CURRENCY_FORMATS = {
-    "EUR (€)": "€#,##0.00",
-    "GBP (£)": "£#,##0.00",
-    "HKD (HK$)": '"HK$"#,##0.00',
-    "CNY (¥)": "¥#,##0.00",
+    "EUR (€)": "#,##0.00",
+    "GBP (£)": "#,##0.00",
+    "HKD (HK$)": "#,##0.00",
+    "CNY (¥)": "#,##0.00",
 }
+
+MONETARY_COLUMN_NAMES = frozenset(
+    {
+        "Money In",
+        "Money Out",
+        "Amount",
+        "Bank Balance",
+        "Debit",
+        "Credit",
+        "Running Balance",
+        "VAT Amount",
+        "Net Amount",
+        "Gross Amount",
+        "Current Year Debit",
+        "Current Year Credit",
+        "Prior Year Debit",
+        "Prior Year Credit",
+    }
+)
+STREAMLIT_MONEY_NUMBER_FORMAT = "%,.2f"
 
 # VAT rate choices shown in Client Setup and the transaction editor
 VAT_RATES_BY_JURISDICTION = {
@@ -577,6 +597,34 @@ def currency_symbol(currency_label: str) -> str:
     if "(" in currency_label and ")" in currency_label:
         return currency_label.split("(")[1].split(")")[0]
     return ""
+
+
+def currency_aware_column_label(column_name: str, currency_label: str) -> str:
+    """Return a monetary header with the selected currency symbol exactly once."""
+    if column_name not in MONETARY_COLUMN_NAMES:
+        return column_name
+    symbol = currency_symbol(currency_label)
+    return f"{column_name} ({symbol})" if symbol else column_name
+
+
+def monetary_column_config(
+    columns: list[str] | pd.Index,
+    currency_label: str,
+) -> dict[str, Any]:
+    """Configure numeric monetary columns for display without changing their values."""
+    return {
+        column: st.column_config.NumberColumn(
+            currency_aware_column_label(column, currency_label),
+            format=STREAMLIT_MONEY_NUMBER_FORMAT,
+        )
+        for column in columns
+        if column in MONETARY_COLUMN_NAMES
+    }
+
+
+def format_monetary_display(value: float | int) -> str:
+    """Format a monetary value for presentation without a currency symbol."""
+    return f"{value:,.2f}"
 
 
 def format_money(amount: float, currency_label: str) -> str:
@@ -1615,7 +1663,12 @@ def format_data_sheet(
     )
 
     for column_index, column_name in enumerate(df.columns):
-        worksheet.write(0, column_index, column_name, header_format)
+        worksheet.write(
+            0,
+            column_index,
+            currency_aware_column_label(column_name, currency_label),
+            header_format,
+        )
 
     worksheet.freeze_panes(1, 0)
 
@@ -1721,7 +1774,12 @@ def write_summary_sheet(
 
     account_headers = ["Account", "Count", "Gross Amount", "Net Amount", "VAT Amount"]
     for column_index, header in enumerate(account_headers):
-        worksheet.write(current_row, column_index, header, header_format)
+        worksheet.write(
+            current_row,
+            column_index,
+            currency_aware_column_label(header, currency_label),
+            header_format,
+        )
     current_row += 1
 
     account_summary = build_account_summary(transactions)
@@ -2607,13 +2665,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
         transactions_for_editor,
         vat_rate_options=transaction_vat_rate_options,
     )
-
-    edited_visible = st.data_editor(
-        editor_data,
-        num_rows="fixed",
-        use_container_width=True,
-        disabled=editor_disabled_columns,
-        column_config={
+    currency_label = client_setup.get("currency", "EUR (€)")
+    editor_column_config = monetary_column_config(editor_data.columns, currency_label)
+    editor_column_config.update(
+        {
             "Vendor / Customer": st.column_config.TextColumn("Vendor / Customer"),
             "Invoice Number": st.column_config.TextColumn("Invoice Number"),
             "Reference": st.column_config.TextColumn("Reference"),
@@ -2632,9 +2687,6 @@ def render_review_and_reporting(client_setup: dict) -> None:
                 options=transaction_vat_rate_options,
                 required=False,
             ),
-            "VAT Amount": st.column_config.NumberColumn("VAT Amount", format="%.2f"),
-            "Net Amount": st.column_config.NumberColumn("Net Amount", format="%.2f"),
-            "Bank Balance": st.column_config.NumberColumn("Bank Balance", format="%.2f"),
             "Review Status": st.column_config.SelectboxColumn(
                 "Review Status",
                 options=REVIEW_STATUSES,
@@ -2642,7 +2694,15 @@ def render_review_and_reporting(client_setup: dict) -> None:
             ),
             "Rule Applied": st.column_config.TextColumn("Rule Applied"),
             "Notes": st.column_config.TextColumn("Notes"),
-        },
+        }
+    )
+
+    edited_visible = st.data_editor(
+        editor_data,
+        num_rows="fixed",
+        use_container_width=True,
+        disabled=editor_disabled_columns,
+        column_config=editor_column_config,
     )
 
     edited_transactions = apply_edited_transactions(
@@ -2699,6 +2759,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
             st.session_state.journal_entries,
             use_container_width=True,
             hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.journal_entries.columns,
+                currency_label,
+            ),
         )
 
         if st.button("Generate General Ledger"):
@@ -2718,6 +2782,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
             st.session_state.general_ledger,
             use_container_width=True,
             hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.general_ledger.columns,
+                currency_label,
+            ),
         )
 
         if st.button("Generate Trial Balance"):
@@ -2744,6 +2812,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
             st.session_state.trial_balance,
             use_container_width=True,
             hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.trial_balance.columns,
+                currency_label,
+            ),
         )
 
         show_trial_balance_validation(

@@ -1,7 +1,5 @@
 """Excel Working Paper export smoke tests."""
 
-from pathlib import Path
-
 import pandas as pd
 import pytest
 from openpyxl import load_workbook
@@ -97,6 +95,16 @@ def test_export_tb_column_order_and_mapped_accounts(app_module, pipeline_output,
 
     workbook = load_workbook(export_path)
     tx_headers = [cell.value for cell in workbook["Transactions"][1]]
+    assert "Money In (€)" in tx_headers
+    assert "Money Out (€)" in tx_headers
+    assert "Amount (€)" in tx_headers
+    assert "VAT Amount (€)" in tx_headers
+    assert "Net Amount (€)" in tx_headers
+    amount_column = tx_headers.index("Amount (€)") + 1
+    assert (
+        workbook["Transactions"].cell(row=2, column=amount_column).number_format
+        == "#,##0.00"
+    )
     account_col = tx_headers.index("Account") + 1
     exported_accounts = [
         workbook["Transactions"].cell(row=row, column=account_col).value
@@ -106,7 +114,10 @@ def test_export_tb_column_order_and_mapped_accounts(app_module, pipeline_output,
     assert "Software Expense" in exported_accounts
 
     tb_headers = [cell.value for cell in workbook["Trial Balance"][1]]
-    assert tb_headers == TRIAL_BALANCE_COLUMNS
+    assert tb_headers == [
+        app_module.currency_aware_column_label(column, CLIENT_SETUP["currency"])
+        for column in TRIAL_BALANCE_COLUMNS
+    ]
 
     tb_rows = {
         workbook["Trial Balance"].cell(row=row, column=2).value: workbook["Trial Balance"].cell(row=row, column=1).value
