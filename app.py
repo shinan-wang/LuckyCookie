@@ -4,7 +4,7 @@ import os
 import re
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import streamlit as st
@@ -13,6 +13,7 @@ from modules.ai_review import (
     AI_CONFIRMED_RULE,
     ClassificationProposal,
     apply_confirmed_classification,
+    proposal_matches_snapshot,
     select_unresolved_transactions,
 )
 from modules.engagement import (
@@ -33,8 +34,16 @@ from modules.mapping import (
     remember_client_mapping,
 )
 from modules.openai_service import (
+    DEFAULT_OPENAI_MODEL,
     OpenAIClassificationError,
-    classify_unresolved_transactions,
+    run_unresolved_classification,
+)
+from modules.ai_telemetry import (
+    FallbackReason,
+    TelemetryRun,
+    configured_model_name,
+    finish_ai_run,
+    start_ai_run,
 )
 from modules.trial_balance import load_wtb_master
 
@@ -2212,6 +2221,61 @@ def configured_openai_api_key() -> str | None:
     return str(secret_key) if secret_key else None
 
 
+def selected_development_simulation() -> str | None:
+    """Return an opt-in service-boundary fault only in development mode."""
+    if os.getenv("LUCKY_COOKIE_DEV_MODE", "").lower() != "true":
+        return None
+    with st.expander("Development-only AI failure simulation"):
+        simulation = st.selectbox(
+            "Simulate AI failure",
+            options=[
+                "None (disabled)",
+                "Missing API key",
+                "Timeout",
+                "Malformed structured output",
+                "Unsupported account recommendation",
+            ],
+            key="ai_development_failure_simulation",
+            help="This is local-only and does not expose API keys or alter bookkeeping data.",
+        )
+    return {
+        "Missing API key": "missing_api_key",
+        "Timeout": "timeout",
+        "Malformed structured output": "malformed_structured_output",
+        "Unsupported account recommendation": "unsupported_wtb_code",
+    }.get(simulation)
+
+
+def record_ai_run(
+    event: TelemetryRun,
+    *,
+    ai_validated_count: int,
+    ai_failed_validation_count: int,
+    ai_omitted_count: int,
+    api_call_count: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    api_status: str,
+    fallback_reason: FallbackReason | None,
+) -> None:
+    """Persist telemetry without allowing a local logging fault to break review."""
+    try:
+        finish_ai_run(
+            event,
+            ai_validated_count=ai_validated_count,
+            ai_failed_validation_count=ai_failed_validation_count,
+            ai_omitted_count=ai_omitted_count,
+            api_call_count=api_call_count,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            api_status=api_status,
+            fallback_reason=fallback_reason,
+        )
+    except Exception:
+        # The classification result remains safe even when optional local telemetry fails.
+        pass
+
+
 def show_unresolved_work_warning(
     transactions: pd.DataFrame,
     *,
@@ -2254,20 +2318,62 @@ def render_ai_classification_review(
             "will be classified in this batch."
         )
 
+    development_simulation = selected_development_simulation()
+
     if st.button("Classify unresolved with AI", key="classify_unresolved_with_ai"):
         try:
+            telemetry_event = start_ai_run(
+                transactions,
+                client_id=str(client_setup.get("client_id", "unknown")),
+                engagement_key=st.session_state.get("active_engagement_key"),
+                unresolved_before_ai_count=len(unresolved),
+                ai_requested_count=len(batch),
+                model_name=configured_model_name(DEFAULT_OPENAI_MODEL),
+            )
             with st.spinner("Preparing classification proposals..."):
-                proposals = classify_unresolved_transactions(
+                result = run_unresolved_classification(
                     batch,
                     client_setup=client_setup,
                     wtb_master=WTB_MASTER,
                     transaction_types=TRANSACTION_TYPES,
                     vat_options=vat_options,
                     api_key=configured_openai_api_key(),
+                    development_simulation=development_simulation,
                 )
         except OpenAIClassificationError as error:
-            st.error(str(error))
+            record_ai_run(
+                telemetry_event,
+                ai_validated_count=0,
+                ai_failed_validation_count=error.failed_validation_count,
+                ai_omitted_count=error.omitted_count,
+                api_call_count=error.api_call_count,
+                input_tokens=error.input_tokens,
+                output_tokens=error.output_tokens,
+                api_status=error.api_status,
+                fallback_reason=cast(FallbackReason, error.reason),
+            )
+            st.warning(
+                "AI classification is currently unavailable. Your transactions have not "
+                "been changed and remain ready for manual review."
+            )
+        except Exception:
+            st.warning(
+                "AI classification is currently unavailable. Your transactions have not "
+                "been changed and remain ready for manual review."
+            )
         else:
+            proposals = result.proposals
+            record_ai_run(
+                telemetry_event,
+                ai_validated_count=len(proposals),
+                ai_failed_validation_count=0,
+                ai_omitted_count=0,
+                api_call_count=1,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                api_status="completed",
+                fallback_reason=None,
+            )
             st.session_state.ai_classification_proposals = [
                 proposal.to_dict() for proposal in proposals
             ]
@@ -2299,6 +2405,17 @@ def render_ai_classification_review(
     for proposal in proposals:
         current = current_by_id.get(proposal.transaction_id)
         if current is None:
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
+        if not proposal_matches_snapshot(
+            proposal,
+            current,
+            client_setup=client_setup,
+            transaction_types=TRANSACTION_TYPES,
+            vat_options=vat_options,
+            wtb_master=WTB_MASTER,
+        ):
             clear_ai_classification_state(st.session_state)
             st.warning("Transactions changed, so prior AI proposals were discarded.")
             return transactions
@@ -2362,6 +2479,21 @@ def render_ai_classification_review(
     )
 
     if st.button("Apply confirmed AI proposals", key="apply_confirmed_ai_proposals"):
+        if any(
+            proposal.transaction_id not in current_by_id
+            or not proposal_matches_snapshot(
+                proposal,
+                current_by_id[proposal.transaction_id],
+                client_setup=client_setup,
+                transaction_types=TRANSACTION_TYPES,
+                vat_options=vat_options,
+                wtb_master=WTB_MASTER,
+            )
+            for proposal in proposals
+        ):
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
         updated = transactions.copy()
         manual_vat_ids = set(st.session_state.get("manual_vat_transaction_ids", []))
         applied_count = 0
@@ -2387,6 +2519,7 @@ def render_ai_classification_review(
                     ).strip(),
                     final_vat_rate=str(reviewed_row["VAT Rate"] or "").strip(),
                     wtb_master=WTB_MASTER,
+                    client_setup=client_setup,
                     transaction_types=set(TRANSACTION_TYPES),
                     vat_options=set(vat_options),
                     rule_applied=rule_applied,

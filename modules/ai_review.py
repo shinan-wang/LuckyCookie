@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import hashlib
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 import pandas as pd
@@ -31,9 +32,113 @@ class ClassificationProposal:
     suggested_vat_rate: str | None
     confidence: str
     reason: str
+    snapshot_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+SNAPSHOT_TRANSACTION_FIELDS = (
+    "Transaction ID",
+    "Date",
+    "Vendor / Customer",
+    "Description",
+    "Amount",
+    "Currency",
+    "Transaction Type",
+    "Account",
+    "Rule Applied",
+)
+SNAPSHOT_WTB_FIELDS = (
+    "Code",
+    "Account Name",
+    "Account Group",
+    "P&L / Balance Sheet",
+    "Active",
+)
+
+
+def normalized_active_wtb_accounts(wtb_master: pd.DataFrame) -> list[dict[str, str]]:
+    """Return the complete active chart context in a stable, hashable form."""
+    active = wtb_master.loc[wtb_master["Active"].astype(str).str.strip() == "Yes"]
+    rows = [
+        {field: str(row.get(field, "")).strip() for field in SNAPSHOT_WTB_FIELDS}
+        for _, row in active.iterrows()
+    ]
+    return sorted(rows, key=lambda row: tuple(row[field] for field in SNAPSHOT_WTB_FIELDS))
+
+
+def classification_snapshot_hash(
+    transaction: pd.Series | dict[str, Any],
+    *,
+    client_setup: dict[str, Any],
+    transaction_types: list[str],
+    vat_options: list[str],
+    wtb_master: pd.DataFrame,
+) -> str:
+    """Hash the complete local classification context without persisting it."""
+    values = {
+        field: _plain_value(transaction.get(field))
+        for field in SNAPSHOT_TRANSACTION_FIELDS
+    }
+    payload = {
+        "transaction": values,
+        "client_context": {
+            "jurisdiction": client_setup.get("jurisdiction", ""),
+            "client_type": client_setup.get("client_type", ""),
+            "vat_registered": client_setup.get("vat_registered", ""),
+        },
+        "allowed_transaction_types": sorted(map(str, transaction_types)),
+        "allowed_vat_rates": sorted(map(str, vat_options)),
+        "active_wtb_accounts": normalized_active_wtb_accounts(wtb_master),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def bind_proposal_snapshots(
+    proposals: list[ClassificationProposal],
+    transactions: pd.DataFrame,
+    *,
+    client_setup: dict[str, Any],
+    transaction_types: list[str],
+    vat_options: list[str],
+    wtb_master: pd.DataFrame,
+) -> list[ClassificationProposal]:
+    """Attach the exact request snapshot to each validated proposal."""
+    snapshot_by_id = {
+        str(row["Transaction ID"]): classification_snapshot_hash(
+            row,
+            client_setup=client_setup,
+            transaction_types=transaction_types,
+            vat_options=vat_options,
+            wtb_master=wtb_master,
+        )
+        for _, row in transactions.iterrows()
+    }
+    return [
+        replace(proposal, snapshot_hash=snapshot_by_id[proposal.transaction_id])
+        for proposal in proposals
+    ]
+
+
+def proposal_matches_snapshot(
+    proposal: ClassificationProposal,
+    transaction: pd.Series | dict[str, Any],
+    *,
+    client_setup: dict[str, Any],
+    transaction_types: list[str],
+    vat_options: list[str],
+    wtb_master: pd.DataFrame,
+) -> bool:
+    """Return whether a proposal still describes the exact current transaction."""
+    return bool(proposal.snapshot_hash) and proposal.snapshot_hash == classification_snapshot_hash(
+        transaction,
+        client_setup=client_setup,
+        transaction_types=transaction_types,
+        vat_options=vat_options,
+        wtb_master=wtb_master,
+    )
 
 
 def is_unresolved_account(account: Any) -> bool:
@@ -214,6 +319,7 @@ def apply_confirmed_classification(
     final_transaction_type: str,
     final_vat_rate: str,
     wtb_master: pd.DataFrame,
+    client_setup: dict[str, Any],
     transaction_types: set[str],
     vat_options: set[str],
     rule_applied: str = AI_CONFIRMED_RULE,
@@ -229,6 +335,15 @@ def apply_confirmed_classification(
         raise ValueError("The proposed transaction no longer exists exactly once.")
     index = matching[0]
     row = transactions.loc[index]
+    if not proposal_matches_snapshot(
+        proposal,
+        row,
+        client_setup=client_setup,
+        transaction_types=sorted(transaction_types),
+        vat_options=sorted(vat_options),
+        wtb_master=wtb_master,
+    ):
+        raise ValueError("The AI proposal is stale and cannot be applied.")
     if not is_unresolved_account(row.get("Account")):
         raise ValueError("The transaction has already been resolved.")
     if str(row.get("Rule Applied", "")).strip() in MAPPING_RULE_LABELS:
