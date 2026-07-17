@@ -1,7 +1,10 @@
 """Lucky Cookie — personal AI bookkeeping application (v0.1 Bookkeeper MVP)."""
 
+import hashlib
+import json
 import os
 import re
+from io import BytesIO
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -149,6 +152,33 @@ JURISDICTION_CURRENCIES = {
 }
 
 CURRENCY_OPTIONS = list(JURISDICTION_CURRENCIES.values())
+
+WIZARD_STEP_SETUP = 0
+WIZARD_STEP_UPLOAD = 1
+WIZARD_STEP_MAP = 2
+WIZARD_STEP_REVIEW = 3
+WIZARD_STEP_REPORTS = 4
+WIZARD_STEP_EXPORT = 5
+WIZARD_STEPS = (
+    (WIZARD_STEP_SETUP, "Client Setup", "Setup"),
+    (WIZARD_STEP_UPLOAD, "Upload Transactions", "Upload"),
+    (WIZARD_STEP_MAP, "Map Columns", "Map"),
+    (WIZARD_STEP_REVIEW, "Review & Categorise", "Review"),
+    (WIZARD_STEP_REPORTS, "Journal & Reports", "Reports"),
+    (WIZARD_STEP_EXPORT, "Export Working Paper", "Export"),
+)
+MAPPING_WIDGET_KEYS = (
+    "wizard_mapping_date_column",
+    "wizard_mapping_description_column",
+    "wizard_mapping_amount_mode",
+    "wizard_mapping_amount_column",
+    "wizard_mapping_money_in_column",
+    "wizard_mapping_money_out_column",
+    "wizard_mapping_reference_column",
+    "wizard_mapping_vendor_column",
+    "wizard_mapping_invoice_column",
+    "wizard_mapping_balance_column",
+)
 
 # Excel values stay numeric and symbol-free; headers identify the selected currency.
 EXCEL_CURRENCY_FORMATS = {
@@ -327,6 +357,39 @@ TRIAL_BALANCE_COLUMNS = [
     "Prior Year Debit",
     "Prior Year Credit",
 ]
+
+JOURNAL_COLUMNS = [
+    "Entry No.",
+    "Transaction ID",
+    "Date",
+    "Reference",
+    "Description",
+    "Account",
+    "Debit",
+    "Credit",
+    "VAT Amount",
+    "Net Amount",
+    "Gross Amount",
+]
+GENERAL_LEDGER_COLUMNS = [
+    "Date",
+    "Entry No.",
+    "Transaction ID",
+    "Reference",
+    "Description",
+    "Account",
+    "Debit",
+    "Credit",
+    "Running Balance",
+]
+TRIAL_BALANCE_VALIDATION_FIELDS = (
+    "total_prior_year_debit",
+    "total_prior_year_credit",
+    "total_current_year_debit",
+    "total_current_year_credit",
+    "difference",
+    "balanced",
+)
 
 # Lucky Cookie professional standard transaction layout (fixed column order)
 STANDARD_COLUMNS = [
@@ -1247,19 +1310,7 @@ def generate_journal_entries(transactions: pd.DataFrame) -> tuple[pd.DataFrame, 
     VAT is not posted here. VAT Rate / VAT Amount / Net Amount stay on
   the Transactions sheet for a future VAT Return module.
     """
-    journal_columns = [
-        "Entry No.",
-        "Transaction ID",
-        "Date",
-        "Reference",
-        "Description",
-        "Account",
-        "Debit",
-        "Credit",
-        "VAT Amount",
-        "Net Amount",
-        "Gross Amount",
-    ]
+    journal_columns = JOURNAL_COLUMNS
 
     def append_journal_line(
         journal_rows: list,
@@ -1340,17 +1391,7 @@ def generate_general_ledger(journal_entries: pd.DataFrame) -> pd.DataFrame:
     Each journal line already has one account with either a debit or a credit.
     Running balance is calculated per account as: Previous Balance + Debit − Credit
     """
-    gl_columns = [
-        "Date",
-        "Entry No.",
-        "Transaction ID",
-        "Reference",
-        "Description",
-        "Account",
-        "Debit",
-        "Credit",
-        "Running Balance",
-    ]
+    gl_columns = GENERAL_LEDGER_COLUMNS
 
     if journal_entries.empty:
         return pd.DataFrame(columns=gl_columns)
@@ -1693,6 +1734,8 @@ def write_summary_sheet(
     workbook,
     transactions: pd.DataFrame,
     client_setup: dict,
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
 ) -> None:
     """Build the Summary sheet with engagement details, metrics, and account totals."""
     worksheet = workbook.add_worksheet("Summary")
@@ -1708,6 +1751,9 @@ def write_summary_sheet(
     title_format = workbook.add_format({"bold": True, "font_size": 16})
     section_format = workbook.add_format({"bold": True, "font_size": 12})
     label_format = workbook.add_format({"bold": True})
+    draft_warning_format = workbook.add_format(
+        {"bold": True, "font_color": "#9C0006", "bg_color": "#FFC7CE", "border": 1}
+    )
     header_format = workbook.add_format(
         {"bold": True, "bg_color": "#D9E1F2", "border": 1, "valign": "vcenter"}
     )
@@ -1729,7 +1775,30 @@ def write_summary_sheet(
     worksheet.write(0, 0, title_text, title_format)
 
     current_row = 2
+    is_draft = export_mode.lower() == "draft"
+    worksheet.write(current_row, 0, "Working Paper Status", label_format)
+    worksheet.write(current_row, 1, "DRAFT" if is_draft else "FINAL", text_format)
+    current_row += 1
+    if is_draft:
+        worksheet.merge_range(
+            current_row,
+            0,
+            current_row,
+            4,
+            "DRAFT — Contains unresolved or Suspense transactions. Not audit-ready.",
+            draft_warning_format,
+        )
+        current_row += 1
+    worksheet.write(current_row, 0, "Generated", label_format)
+    worksheet.write(
+        current_row,
+        1,
+        (generated_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S"),
+        text_format,
+    )
+    current_row += 1
     engagement_details = [
+        ("Client / Company", client_company_name),
         ("Client Type", client_setup.get("client_type", "")),
         ("Jurisdiction", client_setup.get("jurisdiction", "")),
         ("Currency", currency_label),
@@ -1862,19 +1931,17 @@ def write_trial_balance_sheet(
         )
 
 
-def export_to_excel(
+def build_workbook_bytes(
     transactions: pd.DataFrame,
     journal_entries: pd.DataFrame,
     general_ledger: pd.DataFrame,
     trial_balance: pd.DataFrame,
     trial_balance_validation: dict,
     client_setup: dict,
-) -> Path:
-    """Save a five-sheet Excel working paper with client currency formatting."""
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = EXPORT_DIR / f"lucky_cookie_export_{timestamp}.xlsx"
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
+) -> bytes:
+    """Build the canonical five-sheet Excel working paper in memory."""
     currency_label = client_setup.get("currency", "EUR (€)")
 
     # Recalculate VAT so the export always matches the latest VAT rates
@@ -1894,9 +1961,16 @@ def export_to_excel(
         "Net Amount",
     ]
 
-    with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         # Sheet order: Summary, Transactions, Journal Entries, General Ledger, Trial Balance
-        write_summary_sheet(writer.book, transactions, client_setup)
+        write_summary_sheet(
+            writer.book,
+            transactions,
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        )
 
         transactions_export.to_excel(writer, sheet_name="Transactions", index=False)
         journal_export.to_excel(writer, sheet_name="Journal Entries", index=False)
@@ -1933,6 +2007,49 @@ def export_to_excel(
             currency_label,
         )
 
+    return output.getvalue()
+
+
+def sanitized_export_filename(
+    export_mode: str,
+    client_company_name: str | None,
+    generated_at: datetime | None = None,
+) -> str:
+    """Return a portable Draft/Final filename without user-controlled path syntax."""
+    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", client_company_name or "client")
+    safe_name = safe_name.strip("_") or "client"
+    timestamp = (generated_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return f"{export_mode.upper()}_lucky_cookie_{safe_name}_{timestamp}.xlsx"
+
+
+def export_to_excel(
+    transactions: pd.DataFrame,
+    journal_entries: pd.DataFrame,
+    general_ledger: pd.DataFrame,
+    trial_balance: pd.DataFrame,
+    trial_balance_validation: dict,
+    client_setup: dict,
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
+) -> Path:
+    """Optionally save the same in-memory workbook for local development use."""
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    generated_at = generated_at or datetime.now()
+    output_path = EXPORT_DIR / sanitized_export_filename(
+        export_mode, client_setup.get("client_company_name"), generated_at
+    )
+    output_path.write_bytes(
+        build_workbook_bytes(
+            transactions,
+            journal_entries,
+            general_ledger,
+            trial_balance,
+            trial_balance_validation,
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        )
+    )
     return output_path
 
 
@@ -1943,7 +2060,13 @@ def clear_mapped_results() -> None:
     st.session_state.general_ledger = None
     st.session_state.trial_balance = None
     st.session_state.trial_balance_validation = None
+    st.session_state.export_ready = False
     st.session_state.manual_vat_transaction_ids = []
+    clear_wizard_review_state(st.session_state)
+    clear_wizard_report_state(st.session_state)
+    st.session_state["selected_column_mapping"] = None
+    for key in MAPPING_WIDGET_KEYS:
+        st.session_state.pop(key, None)
     clear_ai_classification_state(st.session_state)
 
 
@@ -1954,6 +2077,29 @@ def clear_ai_classification_state(session: Any) -> None:
     session["ai_classification_generation"] = session.get(
         "ai_classification_generation", 0
     ) + 1
+    session["ai_confirmation_draft"] = {}
+
+
+def clear_wizard_review_state(session: Any) -> None:
+    """Clear review completion evidence after material transaction changes."""
+    session["wizard_review_complete"] = False
+    session["wizard_review_snapshot"] = None
+
+
+def clear_wizard_report_state(session: Any) -> None:
+    """Clear report and export freshness evidence after report inputs change."""
+    session["wizard_report_snapshot"] = None
+    session["wizard_report_output_snapshot"] = None
+    session["wizard_export_snapshot"] = None
+    session["export_ready"] = False
+    session.pop("prepared_export_payload", None)
+
+
+def clear_wizard_export_state(session: Any) -> None:
+    """Clear an exported-workbook marker without invalidating accounting reports."""
+    session["wizard_export_snapshot"] = None
+    session["export_ready"] = False
+    session.pop("prepared_export_payload", None)
 
 
 def clear_reporting_results() -> None:
@@ -1961,6 +2107,7 @@ def clear_reporting_results() -> None:
     st.session_state.general_ledger = None
     st.session_state.trial_balance = None
     st.session_state.trial_balance_validation = None
+    clear_wizard_report_state(st.session_state)
 
 
 def normalize_client_setup_dates(client_setup: dict) -> dict:
@@ -1977,6 +2124,8 @@ def clear_upload_session_state(session: dict) -> None:
     """Remove raw upload state from the Streamlit session."""
     session.pop("raw_data", None)
     session.pop("uploaded_filename", None)
+    session.pop("uploaded_file_signature", None)
+    session.pop("upload_failure_signature", None)
 
 
 def clear_derived_reporting_session_state(session: dict) -> None:
@@ -1985,6 +2134,7 @@ def clear_derived_reporting_session_state(session: dict) -> None:
     session["general_ledger"] = None
     session["trial_balance"] = None
     session["trial_balance_validation"] = None
+    clear_wizard_report_state(session)
 
 
 def reset_session_for_new_engagement(session: dict) -> None:
@@ -1995,6 +2145,8 @@ def reset_session_for_new_engagement(session: dict) -> None:
     session["active_engagement_key"] = None
     session["engagement_overwrite_key"] = None
     session["confirm_new_engagement"] = False
+    session["wizard_current_step"] = WIZARD_STEP_SETUP
+    clear_wizard_review_state(session)
     clear_ai_classification_state(session)
     clear_upload_session_state(session)
     clear_derived_reporting_session_state(session)
@@ -2007,10 +2159,13 @@ def apply_loaded_engagement_to_session(session: dict, loaded: dict) -> None:
     session["client_setup"] = normalize_client_setup_dates(loaded["client_setup"])
     session["standardised_transactions"] = loaded["transactions"]
     session["manual_vat_transaction_ids"] = list(loaded["manual_vat_transaction_ids"])
+    session["selected_column_mapping"] = None
     session["active_engagement_key"] = loaded["manifest"]["engagement_key"]
     session["engagement_overwrite_key"] = None
     session["confirm_new_engagement"] = False
+    clear_wizard_review_state(session)
     clear_ai_classification_state(session)
+    session["wizard_current_step"] = resolve_wizard_step(session)
 
 
 def build_engagement_display_label(record: dict) -> str:
@@ -2076,6 +2231,435 @@ def can_save_engagement(client_setup: dict, transactions: pd.DataFrame | None) -
         return str(error)
 
     return None
+
+
+REVIEW_SNAPSHOT_CLIENT_FIELDS = (
+    "client_id",
+    "jurisdiction",
+    "vat_registered",
+    "default_vat_rate",
+    "period_start",
+    "period_end",
+)
+REVIEW_SNAPSHOT_TRANSACTION_FIELDS = tuple(
+    column
+    for column in STANDARD_COLUMNS
+    if column
+    not in {"Currency", "Exchange Rate", "Debit Account", "Credit Account"}
+)
+
+
+def _snapshot_value(value: Any) -> Any:
+    """Convert pandas and date values to deterministic JSON-safe values."""
+    if value is None:
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, float):
+        if pd.isna(value):
+            return None
+        return value.hex()
+    if isinstance(value, (int, str, bool)):
+        return value
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def dataframe_snapshot(frame: pd.DataFrame | None, columns: tuple[str, ...] | None = None) -> str:
+    """Hash a DataFrame with stable columns, row order, and null handling."""
+    if frame is None:
+        payload: dict[str, Any] = {"columns": [], "rows": []}
+    else:
+        selected_columns = list(columns or tuple(frame.columns))
+        selected_columns = [column for column in selected_columns if column in frame]
+        normalized = frame.loc[:, selected_columns].copy()
+        payload = {
+            "columns": selected_columns,
+            "rows": [
+                [_snapshot_value(row[column]) for column in selected_columns]
+                for _, row in normalized.iterrows()
+            ],
+        }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def review_input_snapshot(session: Any) -> str | None:
+    """Hash the reviewed accounting inputs that drive journal and report output."""
+    transactions = session.get("standardised_transactions")
+    client_setup = session.get("client_setup", {})
+    if not isinstance(transactions, pd.DataFrame) or not is_client_setup_complete(client_setup):
+        return None
+    payload = {
+        "transactions": dataframe_snapshot(transactions, REVIEW_SNAPSHOT_TRANSACTION_FIELDS),
+        "client_setup": {
+            field: _snapshot_value(client_setup.get(field))
+            for field in REVIEW_SNAPSHOT_CLIENT_FIELDS
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def report_input_snapshot(session: Any) -> str | None:
+    """Return the current report-input snapshot; reports derive from reviewed inputs."""
+    return review_input_snapshot(session)
+
+
+def report_output_snapshot(session: Any) -> str | None:
+    """Hash the generated report objects and validation result."""
+    validation = session.get("trial_balance_validation")
+    if not isinstance(validation, dict):
+        return None
+    payload = {
+        "journal": dataframe_snapshot(session.get("journal_entries")),
+        "general_ledger": dataframe_snapshot(session.get("general_ledger")),
+        "trial_balance": dataframe_snapshot(session.get("trial_balance")),
+        "validation": {key: _snapshot_value(value) for key, value in sorted(validation.items())},
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def export_input_snapshot(session: Any) -> str | None:
+    """Hash current validated reports and currency presentation for workbook freshness."""
+    report_snapshot = report_input_snapshot(session)
+    validation = session.get("trial_balance_validation")
+    if not report_snapshot or not isinstance(validation, dict):
+        return None
+    payload = {
+        "report_input_snapshot": report_snapshot,
+        "currency": session.get("client_setup", {}).get("currency"),
+        "report_output_snapshot": report_output_snapshot(session),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def has_required_report_schema(frame: Any, required_columns: list[str]) -> bool:
+    """Return whether a non-empty report has every column its renderer/export needs."""
+    return isinstance(frame, pd.DataFrame) and not frame.empty and set(required_columns).issubset(frame.columns)
+
+
+def current_review_is_ready(session: Any) -> bool:
+    """Return whether the current normalized work can be explicitly marked reviewed."""
+    transactions = session.get("standardised_transactions")
+    # Existing workflow permits unresolved/Suspense rows with an explicit warning,
+    # so proposal presence or unresolved rows are not a new navigation block.
+    return (
+        isinstance(transactions, pd.DataFrame)
+        and not transactions.empty
+        and set(STANDARD_COLUMNS).issubset(transactions.columns)
+        and review_input_snapshot(session) is not None
+    )
+
+
+def current_trial_balance_validation(session: Any) -> dict | None:
+    """Return canonical validation only when stored validation is complete and current."""
+    trial_balance = session.get("trial_balance")
+    stored = session.get("trial_balance_validation")
+    if not has_required_report_schema(trial_balance, TRIAL_BALANCE_COLUMNS):
+        return None
+    if not isinstance(stored, dict) or not set(TRIAL_BALANCE_VALIDATION_FIELDS).issubset(stored):
+        return None
+    recomputed = validate_trial_balance(trial_balance)
+    if any(stored.get(field) != recomputed[field] for field in TRIAL_BALANCE_VALIDATION_FIELDS):
+        return None
+    if not bool(recomputed["balanced"]) or recomputed["difference"] != 0:
+        return None
+    return recomputed
+
+
+def current_review_is_complete(session: Any) -> bool:
+    """Return whether an explicit review completion matches current inputs."""
+    current = review_input_snapshot(session)
+    return (
+        current_review_is_ready(session)
+        and bool(session.get("wizard_review_complete"))
+        and bool(current)
+        and current == session.get("wizard_review_snapshot")
+    )
+
+
+def current_reports_are_valid(session: Any) -> bool:
+    """Return whether all reports are present, balanced, and match current inputs."""
+    current = report_input_snapshot(session)
+    return (
+        current_review_is_complete(session)
+        and has_required_report_schema(session.get("journal_entries"), JOURNAL_COLUMNS)
+        and has_required_report_schema(session.get("general_ledger"), GENERAL_LEDGER_COLUMNS)
+        and current_trial_balance_validation(session) is not None
+        and bool(current)
+        and current == session.get("wizard_report_snapshot")
+        and report_output_snapshot(session) == session.get("wizard_report_output_snapshot")
+    )
+
+
+def current_export_is_ready(session: Any) -> bool:
+    """Return whether a workbook was generated from the current valid report state."""
+    current = export_input_snapshot(session)
+    return (
+        current_reports_are_valid(session)
+        and bool(session.get("export_ready"))
+        and bool(current)
+        and current == session.get("wizard_export_snapshot")
+    )
+
+
+def blocking_unresolved_count(session: Any) -> int:
+    """Count current transactions that remain unassigned or in Suspense."""
+    transactions = session.get("standardised_transactions")
+    if not isinstance(transactions, pd.DataFrame) or "Account" not in transactions:
+        return 0
+    return int(transactions["Account"].apply(is_unassigned_account).sum())
+
+
+def current_export_mode(session: Any) -> str | None:
+    """Return the only export mode allowed by current, snapshot-valid reports."""
+    if not current_reports_are_valid(session):
+        return None
+    return "draft" if blocking_unresolved_count(session) else "final"
+
+
+def prepare_export_download(session: Any, client_setup: dict) -> dict | None:
+    """Prepare a snapshot-bound browser download without recording a final export."""
+    export_mode = current_export_mode(session)
+    snapshot = export_input_snapshot(session)
+    if not export_mode or not snapshot:
+        session.pop("prepared_export_payload", None)
+        return None
+
+    existing = session.get("prepared_export_payload")
+    if (
+        isinstance(existing, dict)
+        and existing.get("snapshot") == snapshot
+        and existing.get("mode") == export_mode
+        and isinstance(existing.get("bytes"), bytes)
+    ):
+        return existing
+
+    generated_at = datetime.now()
+    payload = {
+        "mode": export_mode,
+        "snapshot": snapshot,
+        "generated_at": generated_at,
+        "filename": sanitized_export_filename(
+            export_mode, client_setup.get("client_company_name"), generated_at
+        ),
+        "bytes": build_workbook_bytes(
+            session["standardised_transactions"],
+            session["journal_entries"],
+            session["general_ledger"],
+            session["trial_balance"],
+            session["trial_balance_validation"],
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        ),
+    }
+    session["prepared_export_payload"] = payload
+    return payload
+
+
+def record_final_export_download(session: Any, payload: dict) -> bool:
+    """Record only a clicked Final download whose prepared snapshot is still current."""
+    if (
+        payload.get("mode") != "final"
+        or payload.get("snapshot") != export_input_snapshot(session)
+        or current_export_mode(session) != "final"
+    ):
+        return False
+    session["export_ready"] = True
+    session["wizard_export_snapshot"] = payload["snapshot"]
+    return True
+
+
+def record_review_completion(session: Any) -> bool:
+    """Record review completion only for the currently normalized transactions."""
+    snapshot = review_input_snapshot(session)
+    if not snapshot or not current_review_is_ready(session):
+        return False
+    session["wizard_review_complete"] = True
+    session["wizard_review_snapshot"] = snapshot
+    return True
+
+
+def upload_content_signature(filename: str, content: bytes) -> tuple[str, int, str]:
+    """Return a compact signature that detects filename or content changes."""
+    return filename, len(content), hashlib.sha256(content).hexdigest()
+
+
+def stage_uploaded_file(
+    session: Any,
+    filename: str | None,
+    content: bytes | None,
+    parse_candidate: Any,
+) -> tuple[str, pd.DataFrame | None]:
+    """Handle upload selection without replacing an active file until parsing succeeds."""
+    if filename is None or content is None:
+        return "no_selection", session.get("raw_data")
+    signature = upload_content_signature(filename, content)
+    if session.get("uploaded_file_signature") == signature:
+        session.pop("upload_failure_signature", None)
+        return "active", session.get("raw_data")
+    try:
+        candidate_raw_data = parse_candidate()
+    except Exception:
+        session["upload_failure_signature"] = signature
+        return "failed", None
+    session["uploaded_filename"] = filename
+    session["uploaded_file_signature"] = signature
+    session["raw_data"] = candidate_raw_data
+    session.pop("upload_failure_signature", None)
+    return "replaced", candidate_raw_data
+
+
+def resume_active_upload(session: Any) -> bool:
+    """Dismiss a failed replacement attempt while retaining the known active upload."""
+    if not isinstance(session.get("raw_data"), pd.DataFrame):
+        return False
+    session.pop("upload_failure_signature", None)
+    return True
+
+
+def apply_currency_presentation_change(session: Any, currency: str) -> None:
+    """Refresh row currency metadata and require a new currency-labelled workbook."""
+    transactions = session.get("standardised_transactions")
+    if isinstance(transactions, pd.DataFrame):
+        updated = transactions.copy()
+        updated["Currency"] = currency
+        session["standardised_transactions"] = updated
+    clear_wizard_export_state(session)
+
+
+def mapping_choice_index(
+    options: list[str],
+    saved_mapping: dict[str, str],
+    field: str,
+    detected_value: str,
+) -> int:
+    """Prefer a previously applied valid mapping over a fresh auto-detection."""
+    selected = saved_mapping.get(field, detected_value)
+    return column_select_index(options[1:], selected)
+
+
+def mapping_is_already_applied(session: Any, submitted_mapping: dict[str, str]) -> bool:
+    """Return whether reapplying this mapping would only rebuild identical work."""
+    return (
+        submitted_mapping == (session.get("selected_column_mapping") or {})
+        and isinstance(session.get("standardised_transactions"), pd.DataFrame)
+    )
+
+
+def is_client_setup_complete(client_setup: dict) -> bool:
+    """Return whether the existing required client setup values are ready."""
+    required_fields = (
+        "client_company_name",
+        "client_type",
+        "jurisdiction",
+        "currency",
+        "vat_registered",
+        "default_vat_rate",
+        "period_start",
+        "period_end",
+    )
+    if validate_client_id(client_setup.get("client_id", "")) is not None:
+        return False
+    if any(not client_setup.get(field) for field in required_fields):
+        return False
+    try:
+        return client_setup["period_start"] <= client_setup["period_end"]
+    except TypeError:
+        return False
+
+
+def is_step_complete(session: Any, step: int) -> bool:
+    """Return whether the workflow data required for a wizard step exists."""
+    if step == WIZARD_STEP_SETUP:
+        return is_client_setup_complete(session.get("client_setup", {}))
+    if step == WIZARD_STEP_UPLOAD:
+        return session.get("upload_failure_signature") is None and (
+            isinstance(session.get("raw_data"), pd.DataFrame) or isinstance(
+            session.get("standardised_transactions"), pd.DataFrame
+            )
+        )
+    if step == WIZARD_STEP_MAP:
+        return isinstance(session.get("standardised_transactions"), pd.DataFrame)
+    if step == WIZARD_STEP_REVIEW:
+        return current_review_is_complete(session)
+    if step == WIZARD_STEP_REPORTS:
+        return current_reports_are_valid(session)
+    if step == WIZARD_STEP_EXPORT:
+        return current_export_is_ready(session)
+    return False
+
+
+def highest_unlocked_step(session: Any) -> int:
+    """Return the highest wizard step reachable from current validated state."""
+    if not is_step_complete(session, WIZARD_STEP_SETUP):
+        return WIZARD_STEP_SETUP
+    if not is_step_complete(session, WIZARD_STEP_UPLOAD):
+        return WIZARD_STEP_UPLOAD
+    if not is_step_complete(session, WIZARD_STEP_MAP):
+        return WIZARD_STEP_MAP
+    if not is_step_complete(session, WIZARD_STEP_REVIEW):
+        return WIZARD_STEP_REVIEW
+    if not is_step_complete(session, WIZARD_STEP_REPORTS):
+        return WIZARD_STEP_REPORTS
+    return WIZARD_STEP_EXPORT
+
+
+def is_step_unlocked(session: Any, step: int) -> bool:
+    """Return whether a step can be reached without bypassing workflow gating."""
+    return WIZARD_STEP_SETUP <= step <= highest_unlocked_step(session)
+
+
+def resolve_wizard_step(session: Any) -> int:
+    """Clamp a requested step to real session-state completion and unlock state."""
+    requested = session.get("wizard_current_step", WIZARD_STEP_SETUP)
+    if not isinstance(requested, int):
+        requested = WIZARD_STEP_SETUP
+    resolved = min(max(requested, WIZARD_STEP_SETUP), highest_unlocked_step(session))
+    session["wizard_current_step"] = resolved
+    return resolved
+
+
+def client_setup_invalidates_downstream(previous: dict, current: dict) -> bool:
+    """Return whether an edited setup changes normalized accounting context."""
+    material_fields = {
+        "client_id",
+        "client_type",
+        "jurisdiction",
+        "vat_registered",
+        "default_vat_rate",
+        "period_start",
+        "period_end",
+    }
+    return bool(previous) and any(
+        previous.get(field) != current.get(field) for field in material_fields
+    )
+
+
+def accounting_inputs_changed(
+    previous: pd.DataFrame | None,
+    current: pd.DataFrame,
+) -> bool:
+    """Return whether edits require journal and report regeneration."""
+    if previous is None or not previous.index.equals(current.index):
+        return previous is not None
+    # Compare every normalized field used by the transaction, journal, or
+    # workbook outputs. Currency is presentation metadata handled separately.
+    accounting_fields = REVIEW_SNAPSHOT_TRANSACTION_FIELDS
+    return any(
+        column in previous
+        and column in current
+        and not previous[column].equals(current[column])
+        for column in accounting_fields
+    )
 
 
 def show_engagement_status_message() -> None:
@@ -2439,6 +3023,7 @@ def render_ai_classification_review(
             st.session_state.ai_classification_generation = st.session_state.get(
                 "ai_classification_generation", 0
             ) + 1
+            st.session_state.ai_confirmation_draft = {}
             st.rerun()
 
     if (
@@ -2496,6 +3081,19 @@ def render_ai_classification_review(
         )
 
     review_frame = pd.DataFrame(review_rows)
+    draft_by_id = st.session_state.get("ai_confirmation_draft", {})
+    for index, review_row in review_frame.iterrows():
+        draft = draft_by_id.get(str(review_row["Transaction ID"]), {})
+        for field in (
+            "Confirm",
+            "Remember for client",
+            "Overwrite mapping",
+            "Account",
+            "Transaction Type",
+            "VAT Rate",
+        ):
+            if field in draft:
+                review_frame.at[index, field] = draft[field]
     editable_columns = {
         "Confirm",
         "Remember for client",
@@ -2535,6 +3133,20 @@ def render_ai_classification_review(
             ),
         },
     )
+    st.session_state["ai_confirmation_draft"] = {
+        str(row["Transaction ID"]): {
+            field: row[field]
+            for field in (
+                "Confirm",
+                "Remember for client",
+                "Overwrite mapping",
+                "Account",
+                "Transaction Type",
+                "VAT Rate",
+            )
+        }
+        for _, row in reviewed.iterrows()
+    }
 
     if st.button("Apply confirmed AI proposals", key="apply_confirmed_ai_proposals"):
         if any(
@@ -2620,6 +3232,7 @@ def render_ai_classification_review(
             st.session_state.manual_vat_transaction_ids = list(manual_vat_ids)
             st.session_state.journal_entries = None
             clear_reporting_results()
+            clear_wizard_review_state(st.session_state)
             clear_ai_classification_state(st.session_state)
             st.success(f"Applied {applied_count} human-confirmed classification(s).")
             st.rerun()
@@ -2627,8 +3240,8 @@ def render_ai_classification_review(
     return transactions
 
 
-def render_review_and_reporting(client_setup: dict) -> None:
-    """Show review, journal generation, reporting, and export for current transactions."""
+def render_review_step(client_setup: dict) -> None:
+    """Show the transaction review and AI classification step."""
     st.subheader("Step 3 — Review & Categorise Transactions")
     st.write(
         "Edit transaction type, account, VAT rate, and notes in the table below. "
@@ -2653,9 +3266,10 @@ def render_review_and_reporting(client_setup: dict) -> None:
         if column not in EDITABLE_TRANSACTION_COLUMNS
     ]
 
+    previous_transactions = st.session_state.standardised_transactions
     # Suggest transaction type, account, and VAT rate before showing the editor
     transactions_for_editor = apply_transaction_suggestions(
-        st.session_state.standardised_transactions.copy()
+        previous_transactions.copy()
     )
     transactions_for_editor = apply_vat_rate_suggestions(
         transactions_for_editor,
@@ -2723,8 +3337,26 @@ def render_review_and_reporting(client_setup: dict) -> None:
     # Recalculate VAT amounts from the current VAT Rate on each row
     transactions_with_vat = calculate_vat_amounts(edited_transactions)
 
-    # Keep posting accounts on transactions after journal entries have been generated
-    if st.session_state.get("journal_entries") is not None:
+    # Any edited report input makes prior review completion and reports stale.
+    if accounting_inputs_changed(previous_transactions, transactions_with_vat):
+        reports_existed = any(
+            st.session_state.get(key) is not None
+            for key in (
+                "journal_entries",
+                "general_ledger",
+                "trial_balance",
+                "trial_balance_validation",
+            )
+        )
+        st.session_state.journal_entries = None
+        clear_reporting_results()
+        clear_wizard_review_state(st.session_state)
+        if reports_existed:
+            st.warning(
+                "Transaction classifications changed. Journal and reports must be regenerated."
+            )
+    elif st.session_state.get("journal_entries") is not None:
+        # Keep posting accounts on transactions after journal entries have been generated.
         transactions_with_vat = apply_posting_accounts(transactions_with_vat)
 
     st.session_state.standardised_transactions = transactions_with_vat
@@ -2737,16 +3369,24 @@ def render_review_and_reporting(client_setup: dict) -> None:
 
     show_transaction_metrics(transactions_with_vat, client_setup)
 
-    show_unresolved_work_warning(
-        transactions_with_vat,
-        before_action="generating journals",
-    )
+    return
+
+
+def render_reports_step(client_setup: dict) -> None:
+    """Show journal, ledger, and trial-balance generation without re-rendering review."""
+    transactions = st.session_state.standardised_transactions
+    currency_label = client_setup.get("currency", "EUR (€)")
+    st.subheader("Step 4 — Journal & Reports")
+    show_unresolved_work_warning(transactions, before_action="generating journals")
     if st.button("Generate Journal Entries"):
         updated_transactions, journal_entries = generate_journal_entries(
-            transactions_with_vat
+            transactions
         )
         st.session_state.standardised_transactions = updated_transactions
         st.session_state.journal_entries = journal_entries
+        # Journal generation may add deterministic skip notes for zero or
+        # unparseable rows; retain review completion for that generated state.
+        record_review_completion(st.session_state)
         clear_reporting_results()
         st.success(
             f"Generated {journal_entries['Entry No.'].nunique()} journal entries "
@@ -2771,6 +3411,7 @@ def render_review_and_reporting(client_setup: dict) -> None:
             )
             st.session_state.trial_balance = None
             st.session_state.trial_balance_validation = None
+            clear_wizard_report_state(st.session_state)
             st.success(
                 f"Generated General Ledger with "
                 f"{len(st.session_state.general_ledger)} lines."
@@ -2796,11 +3437,21 @@ def render_review_and_reporting(client_setup: dict) -> None:
             except ValueError as error:
                 st.session_state.trial_balance = None
                 st.session_state.trial_balance_validation = None
+                clear_wizard_report_state(st.session_state)
                 st.error(f"Trial Balance generation stopped: {error}")
             else:
                 st.session_state.trial_balance_validation = validate_trial_balance(
                     st.session_state.trial_balance
                 )
+                if bool(st.session_state.trial_balance_validation.get("balanced")):
+                    st.session_state.wizard_report_snapshot = report_input_snapshot(
+                        st.session_state
+                    )
+                    st.session_state.wizard_report_output_snapshot = report_output_snapshot(
+                        st.session_state
+                    )
+                else:
+                    clear_wizard_report_state(st.session_state)
                 st.success(
                     f"Generated Trial Balance with "
                     f"{len(st.session_state.trial_balance)} accounts."
@@ -2823,34 +3474,60 @@ def render_review_and_reporting(client_setup: dict) -> None:
             client_setup,
         )
 
-        st.subheader("Export Working Paper")
-        st.write(
-            f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
-            f"({client_setup.get('currency', '')})."
+
+
+def render_export_step(client_setup: dict) -> None:
+    """Offer a snapshot-bound Draft or Final working-paper browser download."""
+    st.subheader("Step 5 — Export Working Paper")
+    st.write(
+        f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
+        f"({client_setup.get('currency', '')})."
+    )
+    export_mode = current_export_mode(st.session_state)
+    if export_mode is None:
+        st.error(
+            "Current Journal, General Ledger, and Trial Balance reports are required "
+            "before a working paper can be downloaded."
+        )
+        return
+
+    unresolved_count = blocking_unresolved_count(st.session_state)
+    if export_mode == "draft":
+        st.warning(
+            f"{unresolved_count} unresolved or Suspense transaction"
+            f"{'s remain' if unresolved_count != 1 else ' remains'}. "
+            "You can download a DRAFT working paper for review, but it is not audit-ready."
+        )
+    else:
+        st.success(
+            "All transactions have been reviewed and all reports are valid. "
+            "This working paper is ready for final download."
         )
 
-        show_unresolved_work_warning(
-            st.session_state.standardised_transactions,
-            before_action="exporting working papers",
-        )
-        if st.button("Export Excel"):
-            try:
-                transactions_for_export = calculate_vat_amounts(
-                    st.session_state.standardised_transactions
-                )
-                st.session_state.standardised_transactions = transactions_for_export
+    try:
+        payload = prepare_export_download(st.session_state, client_setup)
+    except Exception as error:
+        st.error(f"Could not prepare working paper download: {error}")
+        return
+    if payload is None:
+        st.error("The current reports changed before the download could be prepared.")
+        return
 
-                output_path = export_to_excel(
-                    transactions_for_export,
-                    st.session_state.journal_entries,
-                    st.session_state.general_ledger,
-                    st.session_state.trial_balance,
-                    st.session_state.trial_balance_validation,
-                    client_setup=client_setup,
-                )
-                st.success(f"Exported to `{output_path}`")
-            except Exception as error:
-                st.error(f"Export failed: {error}")
+    downloaded = st.download_button(
+        "Download Draft Working Paper"
+        if export_mode == "draft"
+        else "Download Final Working Paper",
+        data=payload["bytes"],
+        file_name=payload["filename"],
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        key="working_paper_download",
+    )
+    if downloaded and export_mode == "final":
+        if record_final_export_download(st.session_state, payload):
+            st.success("Final working paper download recorded.")
+        else:
+            st.warning("Reports changed before final download could be recorded. Regenerate it.")
 
 
 def render_client_setup() -> dict:
@@ -3026,6 +3703,25 @@ def render_client_setup() -> dict:
         "period_end": period_end,
     }
 
+    previous_setup = st.session_state.get("client_setup", {})
+    currency_changed = (
+        bool(previous_setup)
+        and previous_setup.get("currency") != client_setup.get("currency")
+    )
+    if (
+        client_setup_invalidates_downstream(previous_setup, client_setup)
+        and st.session_state.get("standardised_transactions") is not None
+    ):
+        clear_mapped_results()
+        st.warning(
+            "Client setup changed. Transaction review and reporting outputs must be regenerated."
+        )
+    elif currency_changed and st.session_state.get("standardised_transactions") is not None:
+        apply_currency_presentation_change(st.session_state, client_setup["currency"])
+        st.warning(
+            "Currency changed. Accounting reports were preserved, but regenerate the "
+            "working paper export to update its currency presentation."
+        )
     st.session_state.client_setup = client_setup
     return client_setup
 
@@ -3048,6 +3744,74 @@ def show_transaction_metrics(transactions: pd.DataFrame, client_setup: dict) -> 
         "Unassigned / Suspense",
         metrics["uncategorized_count"],
     )
+
+
+def render_wizard_stepper(current_step: int) -> None:
+    """Render persistent, gated navigation for the six workflow steps."""
+    st.caption(f"Step {current_step + 1} of {len(WIZARD_STEPS)}")
+    columns = st.columns(len(WIZARD_STEPS))
+    for column, (step, full_label, short_label) in zip(columns, WIZARD_STEPS):
+        unlocked = is_step_unlocked(st.session_state, step)
+        completed = is_step_complete(st.session_state, step)
+        if step == current_step:
+            label = f"● {short_label}\nCurrent"
+        elif not unlocked:
+            label = f"🔒 {short_label}\nLocked"
+        elif completed:
+            label = f"✓ {short_label}"
+        else:
+            label = f"→ {short_label}"
+        with column:
+            if st.button(
+                label,
+                key=f"wizard_step_{step}",
+                disabled=step == current_step or not unlocked,
+                use_container_width=True,
+                help=full_label,
+            ):
+                st.session_state.wizard_current_step = step
+                st.rerun()
+
+
+def render_wizard_navigation(current_step: int) -> None:
+    """Render Back/Next controls without changing accounting state on navigation."""
+    next_labels = {
+        WIZARD_STEP_SETUP: "Next: Upload Transactions",
+        WIZARD_STEP_UPLOAD: "Next: Map Columns",
+        WIZARD_STEP_MAP: "Next: Review Transactions",
+        WIZARD_STEP_REVIEW: "Next: Journal & Reports",
+        WIZARD_STEP_REPORTS: "Next: Export Working Paper",
+    }
+    back_labels = {
+        WIZARD_STEP_UPLOAD: "Back: Client Setup",
+        WIZARD_STEP_MAP: "Back: Upload Transactions",
+        WIZARD_STEP_REVIEW: "Back: Map Columns",
+        WIZARD_STEP_REPORTS: "Back: Review & Categorise",
+        WIZARD_STEP_EXPORT: "Back: Journal & Reports",
+    }
+    st.divider()
+    back_column, _, next_column = st.columns([1, 3, 1])
+    if current_step in back_labels:
+        with back_column:
+            if st.button(back_labels[current_step], key=f"wizard_back_{current_step}"):
+                st.session_state.wizard_current_step = current_step - 1
+                st.rerun()
+    if current_step in next_labels:
+        next_step = current_step + 1
+        can_continue = is_step_unlocked(st.session_state, next_step)
+        if current_step == WIZARD_STEP_REVIEW:
+            can_continue = current_review_is_ready(st.session_state)
+        with next_column:
+            if st.button(
+                next_labels[current_step],
+                key=f"wizard_next_{current_step}",
+                disabled=not can_continue,
+            ):
+                if current_step == WIZARD_STEP_REVIEW:
+                    if not record_review_completion(st.session_state):
+                        return
+                st.session_state.wizard_current_step = next_step
+                st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -3076,49 +3840,86 @@ if "ai_classification_client_id" not in st.session_state:
     st.session_state.ai_classification_client_id = None
 if "ai_classification_generation" not in st.session_state:
     st.session_state.ai_classification_generation = 0
+if "wizard_current_step" not in st.session_state:
+    st.session_state.wizard_current_step = WIZARD_STEP_SETUP
+if "wizard_review_complete" not in st.session_state:
+    st.session_state.wizard_review_complete = False
+if "wizard_review_snapshot" not in st.session_state:
+    st.session_state.wizard_review_snapshot = None
+if "wizard_report_snapshot" not in st.session_state:
+    st.session_state.wizard_report_snapshot = None
+if "wizard_report_output_snapshot" not in st.session_state:
+    st.session_state.wizard_report_output_snapshot = None
+if "wizard_export_snapshot" not in st.session_state:
+    st.session_state.wizard_export_snapshot = None
+if "export_ready" not in st.session_state:
+    st.session_state.export_ready = False
+if "selected_column_mapping" not in st.session_state:
+    st.session_state.selected_column_mapping = None
+if "ai_confirmation_draft" not in st.session_state:
+    st.session_state.ai_confirmation_draft = {}
 
 st.title("🍪 Lucky Cookie Bookkeeper")
 st.caption(
     "Personal AI Finance Operating System for bookkeeping and Upwork accounting work."
 )
 
-client_setup = render_client_setup()
+client_setup = st.session_state.client_setup
 render_saved_engagements(client_setup)
 show_engagement_identity_warning(client_setup)
 
+current_step = resolve_wizard_step(st.session_state)
+render_wizard_stepper(current_step)
 st.divider()
 
-# A valid Client ID is required before any downstream workflow
-if validate_client_id(client_setup.get("client_id", "")) is not None:
-    st.error("Enter a valid Client ID in Client Setup to continue.")
-    st.stop()
-
-# ---------------------------------------------------------------------------
-# File upload
-# ---------------------------------------------------------------------------
-
-uploaded_file = st.file_uploader(
-    "Upload bank transactions (CSV or Excel)",
-    type=["csv", "xlsx", "xls"],
-)
-
-if uploaded_file is not None:
-    if st.session_state.get("uploaded_filename") != uploaded_file.name:
-        try:
-            st.session_state.uploaded_filename = uploaded_file.name
-            st.session_state.raw_data = load_uploaded_file(uploaded_file)
+if current_step == WIZARD_STEP_SETUP:
+    client_setup = render_client_setup()
+elif current_step == WIZARD_STEP_UPLOAD:
+    st.subheader("Step 1 — Upload Transactions")
+    uploaded_file = st.file_uploader(
+        "Upload bank transactions (CSV or Excel)", type=["csv", "xlsx", "xls"]
+    )
+    if uploaded_file is not None:
+        upload_status, candidate_raw_data = stage_uploaded_file(
+            st.session_state,
+            uploaded_file.name,
+            uploaded_file.getvalue(),
+            lambda: load_uploaded_file(uploaded_file),
+        )
+        if upload_status == "replaced":
             clear_mapped_results()
-        except Exception as error:
-            st.error(f"Could not read the file: {error}")
-            st.stop()
+            st.warning(
+                "The uploaded file changed. Column mappings and downstream reports have been reset."
+            )
+        elif upload_status == "failed":
+            active_name = st.session_state.get("uploaded_filename", "the prior upload")
+            st.error(
+                f"Could not read `{uploaded_file.name}`. It was not applied; "
+                f"`{active_name}` remains the active upload."
+            )
+        if upload_status in {"active", "replaced"} and isinstance(
+            candidate_raw_data, pd.DataFrame
+        ):
+            st.success("Upload parsed successfully. Continue to map its columns.")
+            st.dataframe(st.session_state.raw_data, use_container_width=True, hide_index=True)
+    else:
+        stage_uploaded_file(st.session_state, None, None, lambda: None)
+        if st.session_state.get("upload_failure_signature") is not None:
+            active_name = st.session_state.get("uploaded_filename", "the prior upload")
+            st.warning(
+                f"Active upload: `{active_name}`. The failed replacement was not applied."
+            )
+            if st.button("Resume previous upload", key="resume_previous_upload"):
+                if resume_active_upload(st.session_state):
+                    st.rerun()
+        elif st.session_state.get("raw_data") is not None:
+            st.info("A parsed upload is already available. You may continue to mapping.")
 
+elif current_step == WIZARD_STEP_MAP and isinstance(
+    st.session_state.get("raw_data"), pd.DataFrame
+):
     raw_data = st.session_state.raw_data
     source_columns = list(raw_data.columns)
-
-    st.subheader("Uploaded Data")
-    st.write("This is the raw file before any column mapping.")
-    st.dataframe(raw_data, use_container_width=True, hide_index=True)
-
     st.subheader("Step 2 — Map Columns")
     st.write(
         "Map the uploaded columns to Lucky Cookie's standard transaction layout. "
@@ -3127,6 +3928,7 @@ if uploaded_file is not None:
 
     column_choices = column_dropdown_options(source_columns)
     detected_amount_mapping = detect_amount_mapping(source_columns)
+    saved_mapping = st.session_state.get("selected_column_mapping") or {}
 
     mapping_col_left, mapping_col_right = st.columns(2)
 
@@ -3136,14 +3938,23 @@ if uploaded_file is not None:
         date_column = st.selectbox(
             "Date column",
             options=column_choices,
-            index=column_select_index(source_columns, guess_column(source_columns, COLUMN_HINTS["date"])),
+            key="wizard_mapping_date_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "date_column",
+                guess_column(source_columns, COLUMN_HINTS["date"]),
+            ),
         )
 
         description_column = st.selectbox(
             "Description column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_description_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "description_column",
                 guess_column(source_columns, COLUMN_HINTS["description"]),
             ),
         )
@@ -3151,7 +3962,11 @@ if uploaded_file is not None:
         amount_mode = st.radio(
             "How are amounts stored in this file?",
             options=[AMOUNT_MODE_SINGLE, AMOUNT_MODE_SPLIT],
-            index=0 if detected_amount_mapping["amount_mode"] == AMOUNT_MODE_SINGLE else 1,
+            key="wizard_mapping_amount_mode",
+            index=0
+            if saved_mapping.get("amount_mode", detected_amount_mapping["amount_mode"])
+            == AMOUNT_MODE_SINGLE
+            else 1,
             horizontal=True,
         )
 
@@ -3163,8 +3978,11 @@ if uploaded_file is not None:
             amount_column = st.selectbox(
                 "Amount column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_amount_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "amount_column",
                     detected_amount_mapping["amount_column"],
                 ),
             )
@@ -3172,8 +3990,11 @@ if uploaded_file is not None:
             money_in_column = st.selectbox(
                 "Money In column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_money_in_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "money_in_column",
                     detected_amount_mapping["money_in_column"],
                 ),
             )
@@ -3181,8 +4002,11 @@ if uploaded_file is not None:
             money_out_column = st.selectbox(
                 "Money Out column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_money_out_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "money_out_column",
                     detected_amount_mapping["money_out_column"],
                 ),
             )
@@ -3193,8 +4017,11 @@ if uploaded_file is not None:
         reference_column = st.selectbox(
             "Reference column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_reference_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "reference_column",
                 guess_column(source_columns, COLUMN_HINTS["reference"]),
             ),
         )
@@ -3202,8 +4029,11 @@ if uploaded_file is not None:
         vendor_column = st.selectbox(
             "Vendor / Customer column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_vendor_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "vendor_column",
                 guess_column(source_columns, COLUMN_HINTS["vendor"]),
             ),
         )
@@ -3211,8 +4041,11 @@ if uploaded_file is not None:
         invoice_column = st.selectbox(
             "Invoice Number column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_invoice_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "invoice_column",
                 guess_column(source_columns, COLUMN_HINTS["invoice"]),
             ),
         )
@@ -3220,8 +4053,11 @@ if uploaded_file is not None:
         balance_column = st.selectbox(
             "Balance column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_balance_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "balance_column",
                 guess_column(source_columns, COLUMN_HINTS["balance"]),
             ),
         )
@@ -3259,10 +4095,28 @@ if uploaded_file is not None:
     else:
         st.success("Ready to apply mapping")
 
+    submitted_mapping = {
+        "date_column": date_column,
+        "description_column": description_column,
+        "reference_column": reference_column,
+        "vendor_column": vendor_column,
+        "invoice_column": invoice_column,
+        "balance_column": balance_column,
+        "amount_mode": amount_mode,
+        "amount_column": amount_column,
+        "money_in_column": money_in_column,
+        "money_out_column": money_out_column,
+    }
+    mapping_unchanged = mapping_is_already_applied(
+        st.session_state, submitted_mapping
+    )
+    if mapping_unchanged:
+        st.info("This mapping is already applied. Existing review and reports are preserved.")
+
     if st.button(
         "Apply Column Mapping",
         type="primary",
-        disabled=bool(missing_required_fields),
+        disabled=bool(missing_required_fields) or mapping_unchanged,
     ):
         # Mapping Library errors must stop the workflow, never be ignored
         try:
@@ -3328,13 +4182,22 @@ if uploaded_file is not None:
         mapped_transactions = apply_transaction_suggestions(mapped_transactions)
         mapped_transactions = apply_vat_rate_suggestions(mapped_transactions, client_setup)
         st.session_state.standardised_transactions = calculate_vat_amounts(mapped_transactions)
+        st.session_state.selected_column_mapping = submitted_mapping
         st.session_state.manual_vat_transaction_ids = []
         st.session_state.journal_entries = None
         st.session_state.active_engagement_key = None
+        clear_wizard_review_state(st.session_state)
         clear_reporting_results()
-        st.success("Column mapping applied. Review the standardised transactions below.")
+        clear_ai_classification_state(st.session_state)
+        st.success("Column mapping applied. Review and reporting outputs must be regenerated.")
 
-if st.session_state.get("standardised_transactions") is not None:
-    render_review_and_reporting(client_setup)
-elif uploaded_file is None:
-    st.info("Complete Client Setup above, then upload a CSV or Excel file to get started.")
+elif current_step == WIZARD_STEP_MAP:
+    st.info("Upload and parse a transaction file before mapping columns.")
+elif current_step == WIZARD_STEP_REVIEW:
+    render_review_step(client_setup)
+elif current_step == WIZARD_STEP_REPORTS:
+    render_reports_step(client_setup)
+elif current_step == WIZARD_STEP_EXPORT:
+    render_export_step(client_setup)
+
+render_wizard_navigation(current_step)
