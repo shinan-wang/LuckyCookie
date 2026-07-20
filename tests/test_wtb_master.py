@@ -1,8 +1,6 @@
 """Regression tests for the WTB Master loader."""
 
 import pytest
-from openpyxl import load_workbook
-
 from modules.trial_balance import WTB_REQUIRED_COLUMNS, load_wtb_master
 from tests.helpers import WTB_TEMPLATE, workbook_variant
 

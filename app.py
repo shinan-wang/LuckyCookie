@@ -49,6 +49,26 @@ from modules.ai_telemetry import (
     start_ai_run,
 )
 from modules.trial_balance import load_wtb_master
+from modules.entity_finance_models import (
+    FXMethod,
+    EntityType,
+    SUPPORTED_CURRENCIES,
+    default_entity_finance_config,
+    default_entity_labels,
+)
+from modules.entity_finance_validation import (
+    OUTPUT_OPTIONS,
+    normalize_iso_date,
+    validate_entity_finance_config,
+    validate_reporting_period,
+)
+from modules.workflow_config import (
+    ACCOUNTING_REVIEW_STEPS,
+    WorkflowType,
+    wizard_steps_for_workflow,
+    workflow_change_requires_reset,
+    workflow_type_from_setup,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -159,14 +179,7 @@ WIZARD_STEP_MAP = 2
 WIZARD_STEP_REVIEW = 3
 WIZARD_STEP_REPORTS = 4
 WIZARD_STEP_EXPORT = 5
-WIZARD_STEPS = (
-    (WIZARD_STEP_SETUP, "Client Setup", "Setup"),
-    (WIZARD_STEP_UPLOAD, "Upload Transactions", "Upload"),
-    (WIZARD_STEP_MAP, "Map Columns", "Map"),
-    (WIZARD_STEP_REVIEW, "Review & Categorise", "Review"),
-    (WIZARD_STEP_REPORTS, "Journal & Reports", "Reports"),
-    (WIZARD_STEP_EXPORT, "Export Working Paper", "Export"),
-)
+WIZARD_STEPS = ACCOUNTING_REVIEW_STEPS
 MAPPING_WIDGET_KEYS = (
     "wizard_mapping_date_column",
     "wizard_mapping_description_column",
@@ -2219,11 +2232,27 @@ def engagement_snapshot_exists(
 
 def can_save_engagement(client_setup: dict, transactions: pd.DataFrame | None) -> str | None:
     """Return an error message when the current session cannot be saved."""
+    try:
+        workflow_type = workflow_type_from_setup(client_setup)
+    except ValueError as error:
+        return str(error)
     if validate_client_id(client_setup.get("client_id", "")) is not None:
         return "Enter a valid Client ID before saving."
 
-    if transactions is None:
+    if transactions is None and workflow_type is not WorkflowType.ENTITY_FINANCE:
         return "Apply column mapping or load an engagement before saving."
+
+    if workflow_type is WorkflowType.ENTITY_FINANCE:
+        try:
+            start = client_setup.get("period_start")
+            end = client_setup.get("period_end")
+            validate_reporting_period(
+                start.isoformat() if isinstance(start, date) else start,
+                end.isoformat() if isinstance(end, date) else end,
+            )
+            validate_entity_finance_config(client_setup.get("entity_finance_config", {}))
+        except ValueError as error:
+            return str(error)
 
     try:
         current_engagement_key_from_setup(client_setup)
@@ -2231,6 +2260,17 @@ def can_save_engagement(client_setup: dict, transactions: pd.DataFrame | None) -
         return str(error)
 
     return None
+
+
+def transactions_for_engagement_save(
+    client_setup: dict, transactions: pd.DataFrame | None
+) -> pd.DataFrame:
+    """Persist setup-only Entity Finance engagements without faking transactions."""
+    if transactions is None and workflow_type_from_setup(client_setup) is WorkflowType.ENTITY_FINANCE:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    if isinstance(transactions, pd.DataFrame):
+        return transactions
+    raise ValueError("Transactions are required for this workflow.")
 
 
 REVIEW_SNAPSHOT_CLIENT_FIELDS = (
@@ -2557,6 +2597,17 @@ def mapping_is_already_applied(session: Any, submitted_mapping: dict[str, str]) 
 
 def is_client_setup_complete(client_setup: dict) -> bool:
     """Return whether the existing required client setup values are ready."""
+    if workflow_type_from_setup(client_setup) is WorkflowType.ENTITY_FINANCE:
+        required_fields: tuple[str, ...] = ("client_company_name", "jurisdiction", "currency", "period_start", "period_end")
+        if validate_client_id(client_setup.get("client_id", "")) is not None:
+            return False
+        if any(not client_setup.get(field) for field in required_fields):
+            return False
+        try:
+            validate_entity_finance_config(client_setup.get("entity_finance_config", {}))
+            return client_setup["period_start"] <= client_setup["period_end"]
+        except (TypeError, ValueError):
+            return False
     required_fields = (
         "client_company_name",
         "client_type",
@@ -2600,6 +2651,9 @@ def is_step_complete(session: Any, step: int) -> bool:
 
 def highest_unlocked_step(session: Any) -> int:
     """Return the highest wizard step reachable from current validated state."""
+    if workflow_type_from_setup(session.get("client_setup")) is WorkflowType.ENTITY_FINANCE:
+        # Entity Finance downstream behavior is deliberately unavailable in Phase 1.
+        return WIZARD_STEP_SETUP
     if not is_step_complete(session, WIZARD_STEP_SETUP):
         return WIZARD_STEP_SETUP
     if not is_step_complete(session, WIZARD_STEP_UPLOAD):
@@ -2639,9 +2693,9 @@ def client_setup_invalidates_downstream(previous: dict, current: dict) -> bool:
         "period_start",
         "period_end",
     }
-    return bool(previous) and any(
+    return workflow_change_requires_reset(previous, current) or (bool(previous) and any(
         previous.get(field) != current.get(field) for field in material_fields
-    )
+    ))
 
 
 def accounting_inputs_changed(
@@ -2704,7 +2758,10 @@ def render_saved_engagements(client_setup: dict) -> None:
                     try:
                         engagement_key = save_engagement(
                             client_setup,
-                            st.session_state.standardised_transactions,
+                            transactions_for_engagement_save(
+                                client_setup,
+                                st.session_state.get("standardised_transactions"),
+                            ),
                             manual_vat_transaction_ids=st.session_state.get(
                                 "manual_vat_transaction_ids", []
                             ),
@@ -2820,7 +2877,10 @@ def render_saved_engagements(client_setup: dict) -> None:
                     try:
                         saved_key = save_engagement(
                             client_setup,
-                            st.session_state.standardised_transactions,
+                            transactions_for_engagement_save(
+                                client_setup,
+                                st.session_state.get("standardised_transactions"),
+                            ),
                             manual_vat_transaction_ids=st.session_state.get(
                                 "manual_vat_transaction_ids", []
                             ),
@@ -3530,6 +3590,145 @@ def render_export_step(client_setup: dict) -> None:
             st.warning("Reports changed before final download could be recorded. Regenerate it.")
 
 
+def _editor_records(frame: pd.DataFrame, fields: list[str]) -> list[dict[str, Any]]:
+    """Return JSON-safe editable records, dropping completely blank table rows."""
+    records: list[dict[str, Any]] = []
+    for record in frame.reindex(columns=fields).fillna("").to_dict("records"):
+        if any(str(value).strip() for value in record.values()):
+            records.append(cast(dict[str, Any], record))
+    return records
+
+
+def render_entity_finance_setup(saved_setup: dict) -> dict:
+    """Render Phase 1 configuration only; downstream Entity Finance remains locked."""
+    st.subheader("Entity Finance Setup")
+    st.caption("Configure reusable operational-finance foundations. Downstream workflow steps arrive in the next phase.")
+    existing = saved_setup.get("entity_finance_config")
+    config = existing if isinstance(existing, dict) else default_entity_finance_config()
+    business = config.get("business", {})
+    labels = config.get("entity_labels", {})
+    currencies = config.get("currencies", {})
+
+    with st.expander("B. Business Details", expanded=True):
+        left, right = st.columns(2)
+        with left:
+            client_id = normalize_client_id(st.text_input("Client ID", value=saved_setup.get("client_id", ""), key="entity_client_id"))
+            company_name = st.text_input("Company Name", value=saved_setup.get("client_company_name", ""), key="entity_company_name")
+            jurisdiction = st.selectbox("Country / Jurisdiction", JURISDICTIONS, index=JURISDICTIONS.index(saved_setup.get("jurisdiction", "Ireland")) if saved_setup.get("jurisdiction", "Ireland") in JURISDICTIONS else 0, key="entity_jurisdiction")
+        with right:
+            try:
+                normalized_financial_year_start = normalize_iso_date(
+                    business.get("financial_year_start"),
+                    "Financial Year Start",
+                    required=True,
+                )
+            except ValueError as error:
+                st.error(f"Entity Finance setup needs attention: {error}")
+                normalized_financial_year_start = date.today().replace(
+                    month=1, day=1
+                ).isoformat()
+            financial_year_start = st.date_input(
+                "Financial Year Start",
+                value=date.fromisoformat(cast(str, normalized_financial_year_start)),
+                key="entity_financial_year_start",
+            )
+            period_start = st.date_input("Reporting Period Start", value=saved_setup.get("period_start", date.today().replace(month=1, day=1)), key="entity_period_start")
+            period_end = st.date_input("Reporting Period End", value=saved_setup.get("period_end", date.today()), key="entity_period_end")
+            st.selectbox("Accounting Basis", ["Cash Basis", "Accrual Basis (future functionality)"], index=0, disabled=True, help="Only Cash Basis is implemented in this phase.")
+
+    with st.expander("C. What You Track", expanded=True):
+        type_values = [item.value for item in EntityType]
+        selected_type = st.selectbox("Entity Type", type_values, index=type_values.index(labels.get("entity_type", "Trip")) if labels.get("entity_type", "Trip") in type_values else 0)
+        defaults = default_entity_labels(selected_type)
+        label_left, label_right = st.columns(2)
+        with label_left:
+            singular = st.text_input("Entity singular label", value=labels.get("singular_label") if selected_type == "Custom" else defaults.singular_label)
+            plural = st.text_input("Entity plural label", value=labels.get("plural_label") if selected_type == "Custom" else defaults.plural_label)
+        with label_right:
+            identifier = st.text_input("Entity ID label", value=labels.get("id_label") if selected_type == "Custom" else defaults.id_label)
+            name_label = st.text_input("Entity name label", value=labels.get("name_label") if selected_type == "Custom" else defaults.name_label)
+
+    with st.expander("D. Profitability"):
+        profitability = config.get("profitability", {})
+        track_profitability = st.checkbox("Track entity profitability", value=bool(profitability.get("track_entity_profitability", True)))
+        direct_cost_label = st.text_input("Direct cost label", value=profitability.get("direct_cost_label", "Direct Costs"))
+        overhead_label = st.text_input("Overhead label", value=profitability.get("overhead_label", "Business Overheads"))
+        include_overheads = st.checkbox("Include overheads in entity margin", value=bool(profitability.get("include_overheads_in_entity_margin", False)), disabled=True, help="Automatic allocation is not implemented in this phase.")
+        unassigned_behavior = st.selectbox("Default unassigned entity behavior", ["Keep visible for review", "Leave unassigned"], index=0)
+
+    with st.expander("E. Bank Accounts and Opening Balances"):
+        account_fields = ["account_id", "account_name", "institution", "currency", "opening_balance", "opening_balance_date", "account_type", "active"]
+        accounts = st.data_editor(pd.DataFrame(config.get("bank_accounts", []), columns=account_fields), num_rows="dynamic", use_container_width=True, key="entity_bank_accounts")
+
+    with st.expander("F. Currency and FX"):
+        currency_options = list(SUPPORTED_CURRENCIES)
+        supported = st.multiselect("Supported Transaction Currencies", currency_options, default=currencies.get("supported_transaction_currencies", ["CAD"]))
+        base_currency = st.selectbox("Base / Reporting Currency", supported or currency_options, index=(supported or currency_options).index(currencies.get("base_currency")) if currencies.get("base_currency") in (supported or currency_options) else 0)
+        fx_values = [item.value for item in FXMethod]
+        fx_method = st.selectbox("FX Method", fx_values, index=fx_values.index(currencies.get("fx_method", FXMethod.MANUAL_TRANSACTION_RATE.value)) if currencies.get("fx_method") in fx_values else 0)
+        st.info("Original amounts stay in original currency. Consolidated revenue, expenses, and profit need a selected conversion method; currencies are never added together without conversion.")
+        fx_fields = ["from_currency", "to_currency", "rate", "effective_date", "rate_type", "source_notes"]
+        fx_rates = st.data_editor(pd.DataFrame(config.get("fx_rates", []), columns=fx_fields), num_rows="dynamic", use_container_width=True, key="entity_fx_rates")
+
+    with st.expander(f"G. {plural or 'Entity'} Master"):
+        entity_fields = ["entity_id", "entity_name", "entity_type", "status", "start_date", "end_date", "counterparty", "default_currency", "notes", "active"]
+        status_options_text = st.text_input(
+            "Entity status options (comma separated)",
+            value=", ".join(config.get("entity_status_options", ["Planned", "Open", "Completed", "Cancelled"])),
+        )
+        entities = st.data_editor(pd.DataFrame(config.get("entity_master", []), columns=entity_fields), num_rows="dynamic", use_container_width=True, key="entity_master")
+        st.caption(f"Inactive or Cancelled {plural or 'entities'} remain historically reportable and require a future usage warning before matching.")
+
+    with st.expander("H. Data Quality Checks"):
+        data_quality = config.get("data_quality", {})
+        data_quality_values = {key: st.checkbox(key.replace("_", " ").title(), value=bool(data_quality.get(key, True)), key=f"entity_quality_{key}") for key in ("require_entity_id", "detect_missing_entity_ids", "detect_potential_duplicates", "detect_inactive_entity_usage", "detect_unknown_bank_accounts", "detect_missing_fx_rates", "detect_loss_making_entities")}
+
+    with st.expander("I. Outputs and Workbook Preferences"):
+        selected_outputs = cast(
+            list[str],
+            st.multiselect("Desired outputs", sorted(OUTPUT_OPTIONS), default=config.get("output_preferences", [])),
+        )
+        preferences = config.get("workbook_preferences", {})
+        workbook_preferences = {key: st.checkbox(key.replace("_", " ").title(), value=bool(preferences.get(key, True)), key=f"entity_workbook_{key}") for key in ("protect_formula_cells", "allow_input_cell_editing", "include_instructions_sheet", "highlight_required_input_cells", "highlight_unresolved_transactions")}
+
+    entity_config = {
+        "version": 1,
+        "business": {"financial_year_start": financial_year_start.isoformat(), "accounting_basis": "Cash Basis"},
+        "entity_labels": {"entity_type": selected_type, "singular_label": singular, "plural_label": plural, "id_label": identifier, "name_label": name_label},
+        "profitability": {"track_entity_profitability": track_profitability, "direct_cost_label": direct_cost_label, "overhead_label": overhead_label, "include_overheads_in_entity_margin": include_overheads, "default_unassigned_entity_behavior": unassigned_behavior},
+        "bank_accounts": _editor_records(accounts, account_fields),
+        "currencies": {"base_currency": base_currency, "supported_transaction_currencies": supported, "fx_method": fx_method},
+        "fx_rates": _editor_records(fx_rates, fx_fields),
+        "entity_master": _editor_records(entities, entity_fields),
+        "entity_status_options": [item.strip() for item in status_options_text.split(",") if item.strip()],
+        "transaction_rules": {"require_entity_id_for_entity_scope": data_quality_values["require_entity_id"]},
+        "data_quality": data_quality_values,
+        "output_preferences": selected_outputs,
+        "workbook_preferences": workbook_preferences,
+    }
+    setup = {"workflow_type": WorkflowType.ENTITY_FINANCE.value, "client_id": client_id, "client_company_name": company_name, "jurisdiction": jurisdiction, "currency": base_currency, "period_start": period_start, "period_end": period_end, "entity_finance_config": entity_config}
+    try:
+        validate_entity_finance_config(entity_config)
+        setup_valid = validate_client_id(client_id) is None and bool(company_name.strip()) and period_start <= period_end
+    except ValueError as error:
+        setup_valid = False
+        st.error(f"Entity Finance setup needs attention: {error}")
+    if not setup_valid:
+        st.warning("Complete the required Entity Finance setup before future workflow steps are unlocked.")
+    st.subheader("Setup Summary")
+    bank_count = len(cast(list[dict[str, Any]], entity_config["bank_accounts"]))
+    entity_count = len(cast(list[dict[str, Any]], entity_config["entity_master"]))
+    st.write(f"Workflow: Entity Finance · Tracking Unit: {singular or 'Custom'} · Base Currency: {base_currency} · Bank Accounts: {bank_count} · {plural or 'Entities'}: {entity_count} · FX Method: {fx_method} · Selected Outputs: {', '.join(selected_outputs) or 'None'}")
+    previous = st.session_state.get("client_setup", {})
+    if workflow_change_requires_reset(previous, setup):
+        clear_mapped_results()
+        st.session_state.active_engagement_key = None
+        st.session_state.wizard_current_step = WIZARD_STEP_SETUP
+        st.warning("Workflow Type changed. Incompatible downstream work was cleared; reusable company details were retained.")
+    st.session_state.client_setup = setup
+    return setup
+
+
 def render_client_setup() -> dict:
     """Show Step 0 and return the current client engagement settings."""
     st.subheader("Step 0 — Client Setup")
@@ -3539,6 +3738,16 @@ def render_client_setup() -> dict:
     )
 
     saved_setup = normalize_client_setup_dates(st.session_state.client_setup or {})
+
+    workflow_values = [item.value for item in WorkflowType]
+    selected_workflow = st.selectbox(
+        "Workflow Type",
+        workflow_values,
+        index=workflow_values.index(workflow_type_from_setup(saved_setup).value),
+        help="Accounting Review preserves the existing bookkeeping workflow. Entity Finance is configuration-only in this phase.",
+    )
+    if selected_workflow == WorkflowType.ENTITY_FINANCE.value:
+        return render_entity_finance_setup(saved_setup)
 
     # -----------------------------------------------------------------------
     # A. Client Information
@@ -3691,6 +3900,7 @@ def render_client_setup() -> dict:
         )
 
     client_setup = {
+        "workflow_type": WorkflowType.ACCOUNTING_REVIEW.value,
         "client_id": client_id,
         "client_company_name": client_company_name,
         "client_type": client_type,
@@ -3747,10 +3957,11 @@ def show_transaction_metrics(transactions: pd.DataFrame, client_setup: dict) -> 
 
 
 def render_wizard_stepper(current_step: int) -> None:
-    """Render persistent, gated navigation for the six workflow steps."""
-    st.caption(f"Step {current_step + 1} of {len(WIZARD_STEPS)}")
-    columns = st.columns(len(WIZARD_STEPS))
-    for column, (step, full_label, short_label) in zip(columns, WIZARD_STEPS):
+    """Render workflow-aware navigation without bypassing completion gates."""
+    steps = wizard_steps_for_workflow(st.session_state.get("client_setup"))
+    st.caption(f"Step {current_step + 1} of {len(steps)}")
+    columns = st.columns(len(steps))
+    for column, (step, full_label, short_label) in zip(columns, steps):
         unlocked = is_step_unlocked(st.session_state, step)
         completed = is_step_complete(st.session_state, step)
         if step == current_step:
@@ -3775,6 +3986,9 @@ def render_wizard_stepper(current_step: int) -> None:
 
 def render_wizard_navigation(current_step: int) -> None:
     """Render Back/Next controls without changing accounting state on navigation."""
+    if workflow_type_from_setup(st.session_state.get("client_setup")) is WorkflowType.ENTITY_FINANCE:
+        st.info("Entity Finance downstream steps are coming in the next phase. Your validated setup is retained for persistence and future workflow configuration.")
+        return
     next_labels = {
         WIZARD_STEP_SETUP: "Next: Upload Transactions",
         WIZARD_STEP_UPLOAD: "Next: Map Columns",

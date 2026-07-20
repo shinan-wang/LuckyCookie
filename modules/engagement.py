@@ -12,6 +12,14 @@ from typing import Any
 
 import pandas as pd
 
+from modules.entity_finance_models import as_jsonable
+from modules.entity_finance_validation import (
+    normalize_currency,
+    validate_entity_finance_config,
+    validate_reporting_period,
+)
+from modules.workflow_config import WorkflowType, workflow_type_from_setup
+
 SCHEMA_VERSION = 1
 
 CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9_-]+$")
@@ -258,8 +266,28 @@ def _validate_client_setup(client_setup: dict[str, Any]) -> None:
             raise ValueError(f"client_setup is missing required field: {field}")
 
     _validate_client_id(str(client_setup["client_id"]))
-    _coerce_date(client_setup["period_start"], "period_start")
-    _coerce_date(client_setup["period_end"], "period_end")
+    period_start = _coerce_date(client_setup["period_start"], "period_start")
+    period_end = _coerce_date(client_setup["period_end"], "period_end")
+    if workflow_type_from_setup(client_setup) is WorkflowType.ENTITY_FINANCE:
+        start_value = (
+            client_setup["period_start"]
+            if isinstance(client_setup["period_start"], str)
+            else period_start.isoformat()
+        )
+        end_value = (
+            client_setup["period_end"]
+            if isinstance(client_setup["period_end"], str)
+            else period_end.isoformat()
+        )
+        validate_reporting_period(start_value, end_value)
+        entity_config = client_setup.get("entity_finance_config", {})
+        validate_entity_finance_config(entity_config)
+        setup_currency = normalize_currency(
+            client_setup.get("currency"), "Client Setup Currency"
+        )
+        if setup_currency != entity_config["currencies"]["base_currency"]:
+            raise ValueError("Client Setup Currency must match Entity Finance Base Currency.")
+        client_setup["currency"] = setup_currency
 
 
 def _prepare_transactions_for_save(transactions: pd.DataFrame) -> pd.DataFrame:
@@ -277,7 +305,7 @@ def _prepare_transactions_for_save(transactions: pd.DataFrame) -> pd.DataFrame:
 
 
 def _serialize_client_setup(client_setup: dict[str, Any]) -> dict[str, Any]:
-    serialized = dict(client_setup)
+    serialized = as_jsonable(client_setup)
     serialized["period_start"] = _coerce_date(
         client_setup["period_start"], "period_start"
     ).isoformat()
@@ -397,6 +425,7 @@ def _load_snapshot_from_dir(snapshot_dir: Path, *, expected_key: str) -> dict[st
     transactions = _load_transactions_csv(snapshot_dir / TRANSACTIONS_FILENAME)
 
     _validate_manifest(manifest, expected_key=expected_key)
+    _validate_client_setup(client_setup)
     _validate_manifest_matches_client_setup(manifest, client_setup)
 
     if not isinstance(manual_vat_transaction_ids, list):

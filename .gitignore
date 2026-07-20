@@ -60,6 +60,16 @@ database/*
 .env
 .env.*
 *.pem
+*.key
+*.p12
+*.pfx
 id_rsa
 secrets.json
 *service-account*.json
+
+# Local logs and coverage artifacts
+*.log
+.coverage
+coverage.xml
+htmlcov/
+.envrc

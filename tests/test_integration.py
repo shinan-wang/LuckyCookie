@@ -98,7 +98,7 @@ def test_balanced_tb_end_to_end(app_module):
     gl = app_module.generate_general_ledger(journals)
     tb = app_module.generate_trial_balance(gl)
     validation = app_module.validate_trial_balance(tb)
-    assert validation["balanced"] == True
+    assert validation["balanced"]
     assert list(tb.columns) == TRIAL_BALANCE_COLUMNS
 
 
