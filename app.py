@@ -27,6 +27,10 @@ from modules.engagement import (
     resolve_engagement_dir,
     save_engagement,
 )
+from modules.import_integrity import (
+    detect_mixed_currency_upload,
+    parse_date_column,
+)
 from modules.mapping import (
     MappingConflictError,
     RULE_APPLIED_CLIENT_MAPPING,
@@ -341,6 +345,10 @@ NOTE_SKIPPED_ZERO_AMOUNT = "Zero amount — no journal entry posted"
 NOTE_SKIPPED_UNPARSEABLE_AMOUNT = (
     "No journal entry posted — original amount could not be parsed"
 )
+NOTE_MISSING_AMOUNT = "Missing amount"
+NOTE_UNKNOWN_TRANSACTION_TYPE = "Unknown transaction type"
+NOTE_UNRECOGNIZED_DATE = "Unrecognized date format"
+IMPORT_INTEGRITY_BLOCKER_KEY = "import_integrity_blocker"
 
 # Columns shown on the Transactions sheet in the Excel working paper
 TRANSACTIONS_EXPORT_COLUMNS = [
@@ -983,7 +991,154 @@ def flag_unparseable_amount_rows(
         )
         updated.at[index, "Notes"] = append_note(updated.at[index, "Notes"], note)
         updated.at[index, "Review Status"] = NEEDS_REVIEW
+        updated.loc[index, ["Money In", "Money Out", "Amount"]] = 0.0
 
+    return updated
+
+
+def detect_negative_directional_amounts(
+    raw_data: pd.DataFrame,
+    column_by_field: dict[str, str],
+) -> list[dict]:
+    """Find negative values in directional Money In or Money Out columns."""
+    issues = []
+    for field_label, column in column_by_field.items():
+        if column == NONE_COLUMN:
+            continue
+        for position, value in enumerate(raw_data[column].tolist()):
+            parsed = parse_amount_value(value)
+            if parsed is not None and parsed < 0:
+                issues.append(
+                    {
+                        "field": field_label,
+                        "column": column,
+                        "file_row": position + 2,
+                        "value": str(value).strip(),
+                    }
+                )
+    return issues
+
+
+def flag_negative_directional_amount_rows(
+    transactions: pd.DataFrame,
+    issues: list[dict],
+) -> pd.DataFrame:
+    """Quarantine rows whose directional amount has an ambiguous negative sign."""
+    updated = transactions.copy()
+    for issue in issues:
+        index = updated.index[issue["file_row"] - 2]
+        note = (
+            f"Negative value '{issue['value']}' found in {issue['field']} column "
+            "— treated as 0.00, direction ambiguous"
+        )
+        updated.loc[index, ["Money In", "Money Out", "Amount"]] = 0.0
+        updated.at[index, "Review Status"] = NEEDS_REVIEW
+        updated.at[index, "Notes"] = append_note(updated.at[index, "Notes"], note)
+    return updated
+
+
+def detect_blank_amount_rows(
+    raw_data: pd.DataFrame,
+    amount_mode: str,
+    amount_column: str,
+    money_in_column: str,
+    money_out_column: str,
+) -> list[dict]:
+    """Find rows where the mapped source contains no amount at all."""
+    issues = []
+    for position in range(len(raw_data)):
+        if amount_mode == AMOUNT_MODE_SINGLE:
+            missing = amount_column != NONE_COLUMN and is_blank_value(
+                raw_data.iloc[position][amount_column]
+            )
+        else:
+            missing = (
+                money_in_column != NONE_COLUMN
+                and money_out_column != NONE_COLUMN
+                and is_blank_value(raw_data.iloc[position][money_in_column])
+                and is_blank_value(raw_data.iloc[position][money_out_column])
+            )
+        if missing:
+            issues.append({"file_row": position + 2})
+    return issues
+
+
+def flag_blank_amount_rows(
+    transactions: pd.DataFrame,
+    issues: list[dict],
+) -> pd.DataFrame:
+    """Quarantine source rows that have no mapped amount value."""
+    updated = transactions.copy()
+    for issue in issues:
+        index = updated.index[issue["file_row"] - 2]
+        updated.loc[index, ["Money In", "Money Out", "Amount"]] = 0.0
+        updated.at[index, "Review Status"] = NEEDS_REVIEW
+        updated.at[index, "Notes"] = append_note(
+            updated.at[index, "Notes"], NOTE_MISSING_AMOUNT
+        )
+    return updated
+
+
+def detect_unknown_transaction_types(
+    raw_data: pd.DataFrame,
+    transaction_type_column: str,
+) -> list[dict]:
+    """Find blank or unsupported values when a direction column is mapped."""
+    if transaction_type_column == NONE_COLUMN:
+        return []
+    issues = []
+    for position, value in enumerate(raw_data[transaction_type_column].tolist()):
+        if normalize_transaction_direction(value) is None:
+            display = "(blank)" if is_blank_value(value) else str(value).strip()
+            issues.append({"file_row": position + 2, "value": display})
+    return issues
+
+
+def flag_unknown_transaction_type_rows(
+    transactions: pd.DataFrame,
+    issues: list[dict],
+) -> pd.DataFrame:
+    """Quarantine rows whose explicitly mapped direction is unknown."""
+    updated = transactions.copy()
+    for issue in issues:
+        index = updated.index[issue["file_row"] - 2]
+        value = issue["value"]
+        note = (
+            f"{NOTE_UNKNOWN_TRANSACTION_TYPE}: {value}"
+            if value == "(blank)"
+            else f"{NOTE_UNKNOWN_TRANSACTION_TYPE}: '{value}'"
+        )
+        updated.loc[index, ["Money In", "Money Out", "Amount"]] = 0.0
+        updated.at[index, "Review Status"] = NEEDS_REVIEW
+        updated.at[index, "Notes"] = append_note(updated.at[index, "Notes"], note)
+    return updated
+
+
+def detect_unparseable_dates(raw_dates: pd.Series, parsed_dates: pd.Series) -> list[dict]:
+    """Find non-blank source dates that remain invalid after column inference."""
+    issues = []
+    for position, (raw_value, parsed_value) in enumerate(
+        zip(raw_dates.tolist(), parsed_dates.tolist())
+    ):
+        if pd.isna(parsed_value):
+            issues.append(
+                {"file_row": position + 2, "value": str(raw_value).strip()}
+            )
+    return issues
+
+
+def flag_unparseable_date_rows(
+    transactions: pd.DataFrame,
+    issues: list[dict],
+) -> pd.DataFrame:
+    """Retain invalid-date rows visibly while removing their accounting effect."""
+    updated = transactions.copy()
+    for issue in issues:
+        index = updated.index[issue["file_row"] - 2]
+        note = f"{NOTE_UNRECOGNIZED_DATE} '{issue['value']}'"
+        updated.loc[index, ["Money In", "Money Out", "Amount"]] = 0.0
+        updated.at[index, "Review Status"] = NEEDS_REVIEW
+        updated.at[index, "Notes"] = append_note(updated.at[index, "Notes"], note)
     return updated
 
 
@@ -1025,7 +1180,9 @@ def build_standardised_dataframe(
     standardised = pd.DataFrame()
 
     standardised["Transaction ID"] = generate_transaction_ids(row_count)
-    standardised["Date"] = series_from_mapping(raw_data, date_column)
+    raw_dates = series_from_mapping(raw_data, date_column)
+    parsed_dates = parse_date_column(raw_dates)
+    standardised["Date"] = parsed_dates
     standardised["Vendor / Customer"] = series_from_mapping(raw_data, vendor_column)
     standardised["Description"] = series_from_mapping(raw_data, description_column)
     standardised["Invoice Number"] = series_from_mapping(raw_data, invoice_column)
@@ -1042,8 +1199,11 @@ def build_standardised_dataframe(
             absolute_amount = amount.abs()
             income_rows = directions == "money_in"
             expense_rows = directions == "money_out"
+            unknown_rows = directions.isna()
             money_in = money_in.mask(income_rows, absolute_amount).mask(expense_rows, 0)
             money_out = money_out.mask(expense_rows, absolute_amount).mask(income_rows, 0)
+            money_in = money_in.mask(unknown_rows, 0)
+            money_out = money_out.mask(unknown_rows, 0)
             amount = money_in - money_out
         standardised["Money In"] = money_in
         standardised["Money Out"] = money_out
@@ -1070,6 +1230,33 @@ def build_standardised_dataframe(
     standardised["Rule Applied"] = "No"
     standardised["Notes"] = ""
 
+    standardised = flag_blank_amount_rows(
+        standardised,
+        detect_blank_amount_rows(
+            raw_data,
+            amount_mode,
+            amount_column,
+            money_in_column,
+            money_out_column,
+        ),
+    )
+    if amount_mode == AMOUNT_MODE_SPLIT:
+        negative_issues = detect_negative_directional_amounts(
+            raw_data,
+            {"Money In": money_in_column, "Money Out": money_out_column},
+        )
+        standardised = flag_negative_directional_amount_rows(
+            standardised, negative_issues
+        )
+    if amount_mode == AMOUNT_MODE_SINGLE and transaction_type_column != NONE_COLUMN:
+        standardised = flag_unknown_transaction_type_rows(
+            standardised,
+            detect_unknown_transaction_types(raw_data, transaction_type_column),
+        )
+    standardised = flag_unparseable_date_rows(
+        standardised,
+        detect_unparseable_dates(raw_dates, parsed_dates),
+    )
     return standardised[STANDARD_COLUMNS]
 
 
@@ -1516,7 +1703,6 @@ def generate_general_ledger(journal_entries: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=gl_columns)
 
     sorted_journal = journal_entries.copy()
-    sorted_journal["Date"] = pd.to_datetime(sorted_journal["Date"], errors="coerce")
     sorted_journal["Debit"] = clean_numeric_series(sorted_journal["Debit"])
     sorted_journal["Credit"] = clean_numeric_series(sorted_journal["Credit"])
     sorted_journal = sorted_journal.sort_values(
@@ -2184,6 +2370,7 @@ def clear_mapped_results() -> None:
     clear_wizard_review_state(st.session_state)
     clear_wizard_report_state(st.session_state)
     st.session_state["selected_column_mapping"] = None
+    st.session_state.pop(IMPORT_INTEGRITY_BLOCKER_KEY, None)
     for key in MAPPING_WIDGET_KEYS:
         st.session_state.pop(key, None)
     clear_ai_classification_state(st.session_state)
@@ -2245,6 +2432,7 @@ def clear_upload_session_state(session: dict) -> None:
     session.pop("uploaded_filename", None)
     session.pop("uploaded_file_signature", None)
     session.pop("upload_failure_signature", None)
+    session.pop(IMPORT_INTEGRITY_BLOCKER_KEY, None)
 
 
 def clear_derived_reporting_session_state(session: dict) -> None:
@@ -2491,6 +2679,22 @@ def has_required_report_schema(frame: Any, required_columns: list[str]) -> bool:
     return isinstance(frame, pd.DataFrame) and not frame.empty and set(required_columns).issubset(frame.columns)
 
 
+def accounting_output_block_reason(session: Any) -> str | None:
+    """Return the persisted reason accounting outputs are unsafe to generate."""
+    blocker = session.get(IMPORT_INTEGRITY_BLOCKER_KEY)
+    if isinstance(blocker, dict) and blocker.get("is_blocking") is True:
+        message = blocker.get("error_message")
+        if isinstance(message, str) and message.strip():
+            return message
+        return "This upload is not safe for accounting output generation."
+    return None
+
+
+def is_engagement_safe_for_accounting_outputs(session: Any) -> bool:
+    """Return whether engagement-level import validation permits accounting output."""
+    return accounting_output_block_reason(session) is None
+
+
 def current_review_is_ready(session: Any) -> bool:
     """Return whether the current normalized work can be explicitly marked reviewed."""
     transactions = session.get("standardised_transactions")
@@ -2535,7 +2739,8 @@ def current_reports_are_valid(session: Any) -> bool:
     """Return whether all reports are present, balanced, and match current inputs."""
     current = report_input_snapshot(session)
     return (
-        current_review_is_complete(session)
+        is_engagement_safe_for_accounting_outputs(session)
+        and current_review_is_complete(session)
         and has_required_report_schema(session.get("journal_entries"), JOURNAL_COLUMNS)
         and has_required_report_schema(session.get("general_ledger"), GENERAL_LEDGER_COLUMNS)
         and current_trial_balance_validation(session) is not None
@@ -2766,6 +2971,8 @@ def highest_unlocked_step(session: Any) -> int:
         return WIZARD_STEP_UPLOAD
     if not is_step_complete(session, WIZARD_STEP_MAP):
         return WIZARD_STEP_MAP
+    if not is_engagement_safe_for_accounting_outputs(session):
+        return WIZARD_STEP_REVIEW
     if not is_step_complete(session, WIZARD_STEP_REVIEW):
         return WIZARD_STEP_REVIEW
     if not is_step_complete(session, WIZARD_STEP_REPORTS):
@@ -3543,6 +3750,10 @@ def render_reports_step(client_setup: dict) -> None:
     transactions = st.session_state.standardised_transactions
     currency_label = client_setup.get("currency", "EUR (€)")
     st.subheader("Step 4 — Journal & Reports")
+    block_reason = accounting_output_block_reason(st.session_state)
+    if block_reason:
+        st.error(block_reason)
+        return
     show_unresolved_work_warning(transactions, before_action="generating journals")
     if st.button("Generate Journal Entries"):
         updated_transactions, journal_entries = generate_journal_entries(
@@ -3645,6 +3856,10 @@ def render_reports_step(client_setup: dict) -> None:
 def render_export_step(client_setup: dict) -> None:
     """Offer a snapshot-bound Draft or Final working-paper browser download."""
     st.subheader("Step 5 — Export Working Paper")
+    block_reason = accounting_output_block_reason(st.session_state)
+    if block_reason:
+        st.error(block_reason)
+        return
     st.write(
         f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
         f"({client_setup.get('currency', '')})."
@@ -4090,6 +4305,15 @@ def render_wizard_stepper(current_step: int) -> None:
                 st.rerun()
 
 
+def can_continue_from_wizard_step(session: Any, current_step: int) -> bool:
+    """Return whether Next may advance without bypassing workflow safety gates."""
+    if current_step == WIZARD_STEP_REVIEW:
+        return current_review_is_ready(
+            session
+        ) and is_engagement_safe_for_accounting_outputs(session)
+    return is_step_unlocked(session, current_step + 1)
+
+
 def render_wizard_navigation(current_step: int) -> None:
     """Render Back/Next controls without changing accounting state on navigation."""
     if workflow_type_from_setup(st.session_state.get("client_setup")) is WorkflowType.ENTITY_FINANCE:
@@ -4118,9 +4342,7 @@ def render_wizard_navigation(current_step: int) -> None:
                 st.rerun()
     if current_step in next_labels:
         next_step = current_step + 1
-        can_continue = is_step_unlocked(st.session_state, next_step)
-        if current_step == WIZARD_STEP_REVIEW:
-            can_continue = current_review_is_ready(st.session_state)
+        can_continue = can_continue_from_wizard_step(st.session_state, current_step)
         with next_column:
             if st.button(
                 next_labels[current_step],
@@ -4240,6 +4462,8 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
 ):
     raw_data = st.session_state.raw_data
     source_columns = list(raw_data.columns)
+    mixed_currency_result = detect_mixed_currency_upload(raw_data)
+    st.session_state[IMPORT_INTEGRITY_BLOCKER_KEY] = mixed_currency_result.to_dict()
     st.subheader("Step 2 — Map Columns")
     st.write(
         "Map the uploaded columns to Lucky Cookie's standard transaction layout. "
@@ -4432,14 +4656,17 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
         )
     )
 
+    if mixed_currency_result.is_blocking and mixed_currency_result.error_message:
+        st.error(mixed_currency_result.error_message)
+
     if unsupported_transaction_types:
         unknown_values = ", ".join(
             f"`{value}`" for value in unsupported_transaction_types
         )
         st.warning(
             "Unsupported Transaction Type value(s): "
-            f"{unknown_values}. Those rows will use the positive/negative Amount "
-            "fallback and should be reviewed."
+            f"{unknown_values}. Those rows will be zeroed and marked Needs Review; "
+            "no sign-based fallback will be used."
         )
 
     if missing_required_fields:
