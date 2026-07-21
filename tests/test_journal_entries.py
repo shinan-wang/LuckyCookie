@@ -1,7 +1,5 @@
 """Regression tests for Journal Entry generation."""
 
-import pandas as pd
-
 from tests.helpers import make_transactions
 
 

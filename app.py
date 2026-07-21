@@ -1,25 +1,81 @@
 """Lucky Cookie — personal AI bookkeeping application (v0.1 Bookkeeper MVP)."""
 
+import hashlib
+import json
+import os
 import re
+from io import BytesIO
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import pandas as pd
 import streamlit as st
 
+from modules.ai_review import (
+    AI_CONFIRMED_RULE,
+    ClassificationProposal,
+    apply_confirmed_classification,
+    proposal_matches_snapshot,
+    select_unresolved_transactions,
+)
+from modules.engagement import (
+    MANIFEST_FILENAME,
+    build_engagement_key,
+    list_engagements,
+    load_engagement,
+    resolve_engagement_dir,
+    save_engagement,
+)
 from modules.mapping import (
+    MappingConflictError,
     RULE_APPLIED_CLIENT_MAPPING,
     RULE_APPLIED_GLOBAL_MAPPING,
     apply_exact_mappings,
+    ensure_runtime_mapping_library,
     load_mapping_library,
+    remember_client_mapping,
+)
+from modules.openai_service import (
+    DEFAULT_OPENAI_MODEL,
+    OpenAIClassificationError,
+    run_unresolved_classification,
+)
+from modules.ai_telemetry import (
+    FallbackReason,
+    TelemetryRun,
+    configured_model_name,
+    finish_ai_run,
+    start_ai_run,
 )
 from modules.trial_balance import load_wtb_master
+from modules.entity_finance_models import (
+    FXMethod,
+    EntityType,
+    SUPPORTED_CURRENCIES,
+    default_entity_finance_config,
+    default_entity_labels,
+)
+from modules.entity_finance_validation import (
+    OUTPUT_OPTIONS,
+    normalize_iso_date,
+    validate_entity_finance_config,
+    validate_reporting_period,
+)
+from modules.workflow_config import (
+    ACCOUNTING_REVIEW_STEPS,
+    WorkflowType,
+    wizard_steps_for_workflow,
+    workflow_change_requires_reset,
+    workflow_type_from_setup,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
 EXPORT_DIR = Path("exports/excel")
+AI_CLASSIFICATION_BATCH_SIZE = 25
 NONE_COLUMN = "(None)"
 NO_VAT = "No VAT"
 
@@ -117,13 +173,53 @@ JURISDICTION_CURRENCIES = {
 
 CURRENCY_OPTIONS = list(JURISDICTION_CURRENCIES.values())
 
-# Excel number formats matched to each currency label
+WIZARD_STEP_SETUP = 0
+WIZARD_STEP_UPLOAD = 1
+WIZARD_STEP_MAP = 2
+WIZARD_STEP_REVIEW = 3
+WIZARD_STEP_REPORTS = 4
+WIZARD_STEP_EXPORT = 5
+WIZARD_STEPS = ACCOUNTING_REVIEW_STEPS
+MAPPING_WIDGET_KEYS = (
+    "wizard_mapping_date_column",
+    "wizard_mapping_description_column",
+    "wizard_mapping_amount_mode",
+    "wizard_mapping_amount_column",
+    "wizard_mapping_money_in_column",
+    "wizard_mapping_money_out_column",
+    "wizard_mapping_reference_column",
+    "wizard_mapping_vendor_column",
+    "wizard_mapping_invoice_column",
+    "wizard_mapping_balance_column",
+)
+
+# Excel values stay numeric and symbol-free; headers identify the selected currency.
 EXCEL_CURRENCY_FORMATS = {
-    "EUR (€)": "€#,##0.00",
-    "GBP (£)": "£#,##0.00",
-    "HKD (HK$)": '"HK$"#,##0.00',
-    "CNY (¥)": "¥#,##0.00",
+    "EUR (€)": "#,##0.00",
+    "GBP (£)": "#,##0.00",
+    "HKD (HK$)": "#,##0.00",
+    "CNY (¥)": "#,##0.00",
 }
+
+MONETARY_COLUMN_NAMES = frozenset(
+    {
+        "Money In",
+        "Money Out",
+        "Amount",
+        "Bank Balance",
+        "Debit",
+        "Credit",
+        "Running Balance",
+        "VAT Amount",
+        "Net Amount",
+        "Gross Amount",
+        "Current Year Debit",
+        "Current Year Credit",
+        "Prior Year Debit",
+        "Prior Year Credit",
+    }
+)
+STREAMLIT_MONEY_NUMBER_FORMAT = "%,.2f"
 
 # VAT rate choices shown in Client Setup and the transaction editor
 VAT_RATES_BY_JURISDICTION = {
@@ -274,6 +370,39 @@ TRIAL_BALANCE_COLUMNS = [
     "Prior Year Debit",
     "Prior Year Credit",
 ]
+
+JOURNAL_COLUMNS = [
+    "Entry No.",
+    "Transaction ID",
+    "Date",
+    "Reference",
+    "Description",
+    "Account",
+    "Debit",
+    "Credit",
+    "VAT Amount",
+    "Net Amount",
+    "Gross Amount",
+]
+GENERAL_LEDGER_COLUMNS = [
+    "Date",
+    "Entry No.",
+    "Transaction ID",
+    "Reference",
+    "Description",
+    "Account",
+    "Debit",
+    "Credit",
+    "Running Balance",
+]
+TRIAL_BALANCE_VALIDATION_FIELDS = (
+    "total_prior_year_debit",
+    "total_prior_year_credit",
+    "total_current_year_debit",
+    "total_current_year_credit",
+    "difference",
+    "balanced",
+)
 
 # Lucky Cookie professional standard transaction layout (fixed column order)
 STANDARD_COLUMNS = [
@@ -544,6 +673,34 @@ def currency_symbol(currency_label: str) -> str:
     if "(" in currency_label and ")" in currency_label:
         return currency_label.split("(")[1].split(")")[0]
     return ""
+
+
+def currency_aware_column_label(column_name: str, currency_label: str) -> str:
+    """Return a monetary header with the selected currency symbol exactly once."""
+    if column_name not in MONETARY_COLUMN_NAMES:
+        return column_name
+    symbol = currency_symbol(currency_label)
+    return f"{column_name} ({symbol})" if symbol else column_name
+
+
+def monetary_column_config(
+    columns: list[str] | pd.Index,
+    currency_label: str,
+) -> dict[str, Any]:
+    """Configure numeric monetary columns for display without changing their values."""
+    return {
+        column: st.column_config.NumberColumn(
+            currency_aware_column_label(column, currency_label),
+            format=STREAMLIT_MONEY_NUMBER_FORMAT,
+        )
+        for column in columns
+        if column in MONETARY_COLUMN_NAMES
+    }
+
+
+def format_monetary_display(value: float | int) -> str:
+    """Format a monetary value for presentation without a currency symbol."""
+    return f"{value:,.2f}"
 
 
 def format_money(amount: float, currency_label: str) -> str:
@@ -1166,19 +1323,7 @@ def generate_journal_entries(transactions: pd.DataFrame) -> tuple[pd.DataFrame, 
     VAT is not posted here. VAT Rate / VAT Amount / Net Amount stay on
   the Transactions sheet for a future VAT Return module.
     """
-    journal_columns = [
-        "Entry No.",
-        "Transaction ID",
-        "Date",
-        "Reference",
-        "Description",
-        "Account",
-        "Debit",
-        "Credit",
-        "VAT Amount",
-        "Net Amount",
-        "Gross Amount",
-    ]
+    journal_columns = JOURNAL_COLUMNS
 
     def append_journal_line(
         journal_rows: list,
@@ -1259,17 +1404,7 @@ def generate_general_ledger(journal_entries: pd.DataFrame) -> pd.DataFrame:
     Each journal line already has one account with either a debit or a credit.
     Running balance is calculated per account as: Previous Balance + Debit − Credit
     """
-    gl_columns = [
-        "Date",
-        "Entry No.",
-        "Transaction ID",
-        "Reference",
-        "Description",
-        "Account",
-        "Debit",
-        "Credit",
-        "Running Balance",
-    ]
+    gl_columns = GENERAL_LEDGER_COLUMNS
 
     if journal_entries.empty:
         return pd.DataFrame(columns=gl_columns)
@@ -1582,7 +1717,12 @@ def format_data_sheet(
     )
 
     for column_index, column_name in enumerate(df.columns):
-        worksheet.write(0, column_index, column_name, header_format)
+        worksheet.write(
+            0,
+            column_index,
+            currency_aware_column_label(column_name, currency_label),
+            header_format,
+        )
 
     worksheet.freeze_panes(1, 0)
 
@@ -1607,6 +1747,8 @@ def write_summary_sheet(
     workbook,
     transactions: pd.DataFrame,
     client_setup: dict,
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
 ) -> None:
     """Build the Summary sheet with engagement details, metrics, and account totals."""
     worksheet = workbook.add_worksheet("Summary")
@@ -1622,6 +1764,9 @@ def write_summary_sheet(
     title_format = workbook.add_format({"bold": True, "font_size": 16})
     section_format = workbook.add_format({"bold": True, "font_size": 12})
     label_format = workbook.add_format({"bold": True})
+    draft_warning_format = workbook.add_format(
+        {"bold": True, "font_color": "#9C0006", "bg_color": "#FFC7CE", "border": 1}
+    )
     header_format = workbook.add_format(
         {"bold": True, "bg_color": "#D9E1F2", "border": 1, "valign": "vcenter"}
     )
@@ -1643,7 +1788,30 @@ def write_summary_sheet(
     worksheet.write(0, 0, title_text, title_format)
 
     current_row = 2
+    is_draft = export_mode.lower() == "draft"
+    worksheet.write(current_row, 0, "Working Paper Status", label_format)
+    worksheet.write(current_row, 1, "DRAFT" if is_draft else "FINAL", text_format)
+    current_row += 1
+    if is_draft:
+        worksheet.merge_range(
+            current_row,
+            0,
+            current_row,
+            4,
+            "DRAFT — Contains unresolved or Suspense transactions. Not audit-ready.",
+            draft_warning_format,
+        )
+        current_row += 1
+    worksheet.write(current_row, 0, "Generated", label_format)
+    worksheet.write(
+        current_row,
+        1,
+        (generated_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S"),
+        text_format,
+    )
+    current_row += 1
     engagement_details = [
+        ("Client / Company", client_company_name),
         ("Client Type", client_setup.get("client_type", "")),
         ("Jurisdiction", client_setup.get("jurisdiction", "")),
         ("Currency", currency_label),
@@ -1688,7 +1856,12 @@ def write_summary_sheet(
 
     account_headers = ["Account", "Count", "Gross Amount", "Net Amount", "VAT Amount"]
     for column_index, header in enumerate(account_headers):
-        worksheet.write(current_row, column_index, header, header_format)
+        worksheet.write(
+            current_row,
+            column_index,
+            currency_aware_column_label(header, currency_label),
+            header_format,
+        )
     current_row += 1
 
     account_summary = build_account_summary(transactions)
@@ -1771,19 +1944,17 @@ def write_trial_balance_sheet(
         )
 
 
-def export_to_excel(
+def build_workbook_bytes(
     transactions: pd.DataFrame,
     journal_entries: pd.DataFrame,
     general_ledger: pd.DataFrame,
     trial_balance: pd.DataFrame,
     trial_balance_validation: dict,
     client_setup: dict,
-) -> Path:
-    """Save a five-sheet Excel working paper with client currency formatting."""
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = EXPORT_DIR / f"lucky_cookie_export_{timestamp}.xlsx"
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
+) -> bytes:
+    """Build the canonical five-sheet Excel working paper in memory."""
     currency_label = client_setup.get("currency", "EUR (€)")
 
     # Recalculate VAT so the export always matches the latest VAT rates
@@ -1803,9 +1974,16 @@ def export_to_excel(
         "Net Amount",
     ]
 
-    with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         # Sheet order: Summary, Transactions, Journal Entries, General Ledger, Trial Balance
-        write_summary_sheet(writer.book, transactions, client_setup)
+        write_summary_sheet(
+            writer.book,
+            transactions,
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        )
 
         transactions_export.to_excel(writer, sheet_name="Transactions", index=False)
         journal_export.to_excel(writer, sheet_name="Journal Entries", index=False)
@@ -1842,6 +2020,49 @@ def export_to_excel(
             currency_label,
         )
 
+    return output.getvalue()
+
+
+def sanitized_export_filename(
+    export_mode: str,
+    client_company_name: str | None,
+    generated_at: datetime | None = None,
+) -> str:
+    """Return a portable Draft/Final filename without user-controlled path syntax."""
+    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", client_company_name or "client")
+    safe_name = safe_name.strip("_") or "client"
+    timestamp = (generated_at or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return f"{export_mode.upper()}_lucky_cookie_{safe_name}_{timestamp}.xlsx"
+
+
+def export_to_excel(
+    transactions: pd.DataFrame,
+    journal_entries: pd.DataFrame,
+    general_ledger: pd.DataFrame,
+    trial_balance: pd.DataFrame,
+    trial_balance_validation: dict,
+    client_setup: dict,
+    export_mode: str = "final",
+    generated_at: datetime | None = None,
+) -> Path:
+    """Optionally save the same in-memory workbook for local development use."""
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    generated_at = generated_at or datetime.now()
+    output_path = EXPORT_DIR / sanitized_export_filename(
+        export_mode, client_setup.get("client_company_name"), generated_at
+    )
+    output_path.write_bytes(
+        build_workbook_bytes(
+            transactions,
+            journal_entries,
+            general_ledger,
+            trial_balance,
+            trial_balance_validation,
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        )
+    )
     return output_path
 
 
@@ -1852,7 +2073,46 @@ def clear_mapped_results() -> None:
     st.session_state.general_ledger = None
     st.session_state.trial_balance = None
     st.session_state.trial_balance_validation = None
+    st.session_state.export_ready = False
     st.session_state.manual_vat_transaction_ids = []
+    clear_wizard_review_state(st.session_state)
+    clear_wizard_report_state(st.session_state)
+    st.session_state["selected_column_mapping"] = None
+    for key in MAPPING_WIDGET_KEYS:
+        st.session_state.pop(key, None)
+    clear_ai_classification_state(st.session_state)
+
+
+def clear_ai_classification_state(session: Any) -> None:
+    """Clear unconfirmed AI proposals without touching transaction data."""
+    session["ai_classification_proposals"] = []
+    session["ai_classification_client_id"] = None
+    session["ai_classification_generation"] = session.get(
+        "ai_classification_generation", 0
+    ) + 1
+    session["ai_confirmation_draft"] = {}
+
+
+def clear_wizard_review_state(session: Any) -> None:
+    """Clear review completion evidence after material transaction changes."""
+    session["wizard_review_complete"] = False
+    session["wizard_review_snapshot"] = None
+
+
+def clear_wizard_report_state(session: Any) -> None:
+    """Clear report and export freshness evidence after report inputs change."""
+    session["wizard_report_snapshot"] = None
+    session["wizard_report_output_snapshot"] = None
+    session["wizard_export_snapshot"] = None
+    session["export_ready"] = False
+    session.pop("prepared_export_payload", None)
+
+
+def clear_wizard_export_state(session: Any) -> None:
+    """Clear an exported-workbook marker without invalidating accounting reports."""
+    session["wizard_export_snapshot"] = None
+    session["export_ready"] = False
+    session.pop("prepared_export_payload", None)
 
 
 def clear_reporting_results() -> None:
@@ -1860,6 +2120,1613 @@ def clear_reporting_results() -> None:
     st.session_state.general_ledger = None
     st.session_state.trial_balance = None
     st.session_state.trial_balance_validation = None
+    clear_wizard_report_state(st.session_state)
+
+
+def normalize_client_setup_dates(client_setup: dict) -> dict:
+    """Convert persisted ISO period dates back to date objects for the UI."""
+    setup = dict(client_setup)
+    for field in ("period_start", "period_end"):
+        value = setup.get(field)
+        if isinstance(value, str) and value:
+            setup[field] = date.fromisoformat(value)
+    return setup
+
+
+def clear_upload_session_state(session: dict) -> None:
+    """Remove raw upload state from the Streamlit session."""
+    session.pop("raw_data", None)
+    session.pop("uploaded_filename", None)
+    session.pop("uploaded_file_signature", None)
+    session.pop("upload_failure_signature", None)
+
+
+def clear_derived_reporting_session_state(session: dict) -> None:
+    """Remove journal, GL, and TB outputs derived from prior work."""
+    session["journal_entries"] = None
+    session["general_ledger"] = None
+    session["trial_balance"] = None
+    session["trial_balance_validation"] = None
+    clear_wizard_report_state(session)
+
+
+def reset_session_for_new_engagement(session: dict) -> None:
+    """Clear the current in-session engagement without deleting saved files."""
+    session["client_setup"] = {}
+    session["standardised_transactions"] = None
+    session["manual_vat_transaction_ids"] = []
+    session["active_engagement_key"] = None
+    session["engagement_overwrite_key"] = None
+    session["confirm_new_engagement"] = False
+    session["wizard_current_step"] = WIZARD_STEP_SETUP
+    clear_wizard_review_state(session)
+    clear_ai_classification_state(session)
+    clear_upload_session_state(session)
+    clear_derived_reporting_session_state(session)
+
+
+def apply_loaded_engagement_to_session(session: dict, loaded: dict) -> None:
+    """Replace the active session engagement with a saved snapshot."""
+    clear_upload_session_state(session)
+    clear_derived_reporting_session_state(session)
+    session["client_setup"] = normalize_client_setup_dates(loaded["client_setup"])
+    session["standardised_transactions"] = loaded["transactions"]
+    session["manual_vat_transaction_ids"] = list(loaded["manual_vat_transaction_ids"])
+    session["selected_column_mapping"] = None
+    session["active_engagement_key"] = loaded["manifest"]["engagement_key"]
+    session["engagement_overwrite_key"] = None
+    session["confirm_new_engagement"] = False
+    clear_wizard_review_state(session)
+    clear_ai_classification_state(session)
+    session["wizard_current_step"] = resolve_wizard_step(session)
+
+
+def build_engagement_display_label(record: dict) -> str:
+    """Build a human-readable saved engagement label for the selectbox."""
+    company = (record.get("client_company_name") or "").strip()
+    client_id = record.get("client_id", "")
+    period_start = record.get("period_start", "")
+    period_end = record.get("period_end", "")
+    saved_at = record.get("saved_at", "")
+
+    parts = []
+    if company:
+        parts.append(company)
+    parts.append(client_id)
+    parts.append(f"{period_start} to {period_end}")
+    if saved_at:
+        parts.append(f"saved {saved_at}")
+    return " — ".join(parts)
+
+
+def current_engagement_key_from_setup(client_setup: dict) -> str:
+    """Derive the engagement key from the current Client Setup values."""
+    return build_engagement_key(
+        client_setup["client_id"],
+        client_setup["period_start"],
+        client_setup["period_end"],
+    )
+
+
+def engagement_identity_changed(session: dict, client_setup: dict) -> bool:
+    """Return True when Client Setup no longer matches the loaded engagement key."""
+    active_key = session.get("active_engagement_key")
+    if not active_key:
+        return False
+
+    try:
+        return current_engagement_key_from_setup(client_setup) != active_key
+    except ValueError:
+        return True
+
+
+def engagement_snapshot_exists(
+    engagement_key: str,
+    storage_root: Path | str | None = None,
+) -> bool:
+    """Return True when a saved engagement snapshot already exists on disk."""
+    return (
+        resolve_engagement_dir(engagement_key, storage_root) / MANIFEST_FILENAME
+    ).exists()
+
+
+def can_save_engagement(client_setup: dict, transactions: pd.DataFrame | None) -> str | None:
+    """Return an error message when the current session cannot be saved."""
+    try:
+        workflow_type = workflow_type_from_setup(client_setup)
+    except ValueError as error:
+        return str(error)
+    if validate_client_id(client_setup.get("client_id", "")) is not None:
+        return "Enter a valid Client ID before saving."
+
+    if transactions is None and workflow_type is not WorkflowType.ENTITY_FINANCE:
+        return "Apply column mapping or load an engagement before saving."
+
+    if workflow_type is WorkflowType.ENTITY_FINANCE:
+        try:
+            start = client_setup.get("period_start")
+            end = client_setup.get("period_end")
+            validate_reporting_period(
+                start.isoformat() if isinstance(start, date) else start,
+                end.isoformat() if isinstance(end, date) else end,
+            )
+            validate_entity_finance_config(client_setup.get("entity_finance_config", {}))
+        except ValueError as error:
+            return str(error)
+
+    try:
+        current_engagement_key_from_setup(client_setup)
+    except ValueError as error:
+        return str(error)
+
+    return None
+
+
+def transactions_for_engagement_save(
+    client_setup: dict, transactions: pd.DataFrame | None
+) -> pd.DataFrame:
+    """Persist setup-only Entity Finance engagements without faking transactions."""
+    if transactions is None and workflow_type_from_setup(client_setup) is WorkflowType.ENTITY_FINANCE:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+    if isinstance(transactions, pd.DataFrame):
+        return transactions
+    raise ValueError("Transactions are required for this workflow.")
+
+
+REVIEW_SNAPSHOT_CLIENT_FIELDS = (
+    "client_id",
+    "jurisdiction",
+    "vat_registered",
+    "default_vat_rate",
+    "period_start",
+    "period_end",
+)
+REVIEW_SNAPSHOT_TRANSACTION_FIELDS = tuple(
+    column
+    for column in STANDARD_COLUMNS
+    if column
+    not in {"Currency", "Exchange Rate", "Debit Account", "Credit Account"}
+)
+
+
+def _snapshot_value(value: Any) -> Any:
+    """Convert pandas and date values to deterministic JSON-safe values."""
+    if value is None:
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, float):
+        if pd.isna(value):
+            return None
+        return value.hex()
+    if isinstance(value, (int, str, bool)):
+        return value
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def dataframe_snapshot(frame: pd.DataFrame | None, columns: tuple[str, ...] | None = None) -> str:
+    """Hash a DataFrame with stable columns, row order, and null handling."""
+    if frame is None:
+        payload: dict[str, Any] = {"columns": [], "rows": []}
+    else:
+        selected_columns = list(columns or tuple(frame.columns))
+        selected_columns = [column for column in selected_columns if column in frame]
+        normalized = frame.loc[:, selected_columns].copy()
+        payload = {
+            "columns": selected_columns,
+            "rows": [
+                [_snapshot_value(row[column]) for column in selected_columns]
+                for _, row in normalized.iterrows()
+            ],
+        }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def review_input_snapshot(session: Any) -> str | None:
+    """Hash the reviewed accounting inputs that drive journal and report output."""
+    transactions = session.get("standardised_transactions")
+    client_setup = session.get("client_setup", {})
+    if not isinstance(transactions, pd.DataFrame) or not is_client_setup_complete(client_setup):
+        return None
+    payload = {
+        "transactions": dataframe_snapshot(transactions, REVIEW_SNAPSHOT_TRANSACTION_FIELDS),
+        "client_setup": {
+            field: _snapshot_value(client_setup.get(field))
+            for field in REVIEW_SNAPSHOT_CLIENT_FIELDS
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def report_input_snapshot(session: Any) -> str | None:
+    """Return the current report-input snapshot; reports derive from reviewed inputs."""
+    return review_input_snapshot(session)
+
+
+def report_output_snapshot(session: Any) -> str | None:
+    """Hash the generated report objects and validation result."""
+    validation = session.get("trial_balance_validation")
+    if not isinstance(validation, dict):
+        return None
+    payload = {
+        "journal": dataframe_snapshot(session.get("journal_entries")),
+        "general_ledger": dataframe_snapshot(session.get("general_ledger")),
+        "trial_balance": dataframe_snapshot(session.get("trial_balance")),
+        "validation": {key: _snapshot_value(value) for key, value in sorted(validation.items())},
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def export_input_snapshot(session: Any) -> str | None:
+    """Hash current validated reports and currency presentation for workbook freshness."""
+    report_snapshot = report_input_snapshot(session)
+    validation = session.get("trial_balance_validation")
+    if not report_snapshot or not isinstance(validation, dict):
+        return None
+    payload = {
+        "report_input_snapshot": report_snapshot,
+        "currency": session.get("client_setup", {}).get("currency"),
+        "report_output_snapshot": report_output_snapshot(session),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def has_required_report_schema(frame: Any, required_columns: list[str]) -> bool:
+    """Return whether a non-empty report has every column its renderer/export needs."""
+    return isinstance(frame, pd.DataFrame) and not frame.empty and set(required_columns).issubset(frame.columns)
+
+
+def current_review_is_ready(session: Any) -> bool:
+    """Return whether the current normalized work can be explicitly marked reviewed."""
+    transactions = session.get("standardised_transactions")
+    # Existing workflow permits unresolved/Suspense rows with an explicit warning,
+    # so proposal presence or unresolved rows are not a new navigation block.
+    return (
+        isinstance(transactions, pd.DataFrame)
+        and not transactions.empty
+        and set(STANDARD_COLUMNS).issubset(transactions.columns)
+        and review_input_snapshot(session) is not None
+    )
+
+
+def current_trial_balance_validation(session: Any) -> dict | None:
+    """Return canonical validation only when stored validation is complete and current."""
+    trial_balance = session.get("trial_balance")
+    stored = session.get("trial_balance_validation")
+    if not has_required_report_schema(trial_balance, TRIAL_BALANCE_COLUMNS):
+        return None
+    if not isinstance(stored, dict) or not set(TRIAL_BALANCE_VALIDATION_FIELDS).issubset(stored):
+        return None
+    recomputed = validate_trial_balance(trial_balance)
+    if any(stored.get(field) != recomputed[field] for field in TRIAL_BALANCE_VALIDATION_FIELDS):
+        return None
+    if not bool(recomputed["balanced"]) or recomputed["difference"] != 0:
+        return None
+    return recomputed
+
+
+def current_review_is_complete(session: Any) -> bool:
+    """Return whether an explicit review completion matches current inputs."""
+    current = review_input_snapshot(session)
+    return (
+        current_review_is_ready(session)
+        and bool(session.get("wizard_review_complete"))
+        and bool(current)
+        and current == session.get("wizard_review_snapshot")
+    )
+
+
+def current_reports_are_valid(session: Any) -> bool:
+    """Return whether all reports are present, balanced, and match current inputs."""
+    current = report_input_snapshot(session)
+    return (
+        current_review_is_complete(session)
+        and has_required_report_schema(session.get("journal_entries"), JOURNAL_COLUMNS)
+        and has_required_report_schema(session.get("general_ledger"), GENERAL_LEDGER_COLUMNS)
+        and current_trial_balance_validation(session) is not None
+        and bool(current)
+        and current == session.get("wizard_report_snapshot")
+        and report_output_snapshot(session) == session.get("wizard_report_output_snapshot")
+    )
+
+
+def current_export_is_ready(session: Any) -> bool:
+    """Return whether a workbook was generated from the current valid report state."""
+    current = export_input_snapshot(session)
+    return (
+        current_reports_are_valid(session)
+        and bool(session.get("export_ready"))
+        and bool(current)
+        and current == session.get("wizard_export_snapshot")
+    )
+
+
+def blocking_unresolved_count(session: Any) -> int:
+    """Count current transactions that remain unassigned or in Suspense."""
+    transactions = session.get("standardised_transactions")
+    if not isinstance(transactions, pd.DataFrame) or "Account" not in transactions:
+        return 0
+    return int(transactions["Account"].apply(is_unassigned_account).sum())
+
+
+def current_export_mode(session: Any) -> str | None:
+    """Return the only export mode allowed by current, snapshot-valid reports."""
+    if not current_reports_are_valid(session):
+        return None
+    return "draft" if blocking_unresolved_count(session) else "final"
+
+
+def prepare_export_download(session: Any, client_setup: dict) -> dict | None:
+    """Prepare a snapshot-bound browser download without recording a final export."""
+    export_mode = current_export_mode(session)
+    snapshot = export_input_snapshot(session)
+    if not export_mode or not snapshot:
+        session.pop("prepared_export_payload", None)
+        return None
+
+    existing = session.get("prepared_export_payload")
+    if (
+        isinstance(existing, dict)
+        and existing.get("snapshot") == snapshot
+        and existing.get("mode") == export_mode
+        and isinstance(existing.get("bytes"), bytes)
+    ):
+        return existing
+
+    generated_at = datetime.now()
+    payload = {
+        "mode": export_mode,
+        "snapshot": snapshot,
+        "generated_at": generated_at,
+        "filename": sanitized_export_filename(
+            export_mode, client_setup.get("client_company_name"), generated_at
+        ),
+        "bytes": build_workbook_bytes(
+            session["standardised_transactions"],
+            session["journal_entries"],
+            session["general_ledger"],
+            session["trial_balance"],
+            session["trial_balance_validation"],
+            client_setup,
+            export_mode=export_mode,
+            generated_at=generated_at,
+        ),
+    }
+    session["prepared_export_payload"] = payload
+    return payload
+
+
+def record_final_export_download(session: Any, payload: dict) -> bool:
+    """Record only a clicked Final download whose prepared snapshot is still current."""
+    if (
+        payload.get("mode") != "final"
+        or payload.get("snapshot") != export_input_snapshot(session)
+        or current_export_mode(session) != "final"
+    ):
+        return False
+    session["export_ready"] = True
+    session["wizard_export_snapshot"] = payload["snapshot"]
+    return True
+
+
+def record_review_completion(session: Any) -> bool:
+    """Record review completion only for the currently normalized transactions."""
+    snapshot = review_input_snapshot(session)
+    if not snapshot or not current_review_is_ready(session):
+        return False
+    session["wizard_review_complete"] = True
+    session["wizard_review_snapshot"] = snapshot
+    return True
+
+
+def upload_content_signature(filename: str, content: bytes) -> tuple[str, int, str]:
+    """Return a compact signature that detects filename or content changes."""
+    return filename, len(content), hashlib.sha256(content).hexdigest()
+
+
+def stage_uploaded_file(
+    session: Any,
+    filename: str | None,
+    content: bytes | None,
+    parse_candidate: Any,
+) -> tuple[str, pd.DataFrame | None]:
+    """Handle upload selection without replacing an active file until parsing succeeds."""
+    if filename is None or content is None:
+        return "no_selection", session.get("raw_data")
+    signature = upload_content_signature(filename, content)
+    if session.get("uploaded_file_signature") == signature:
+        session.pop("upload_failure_signature", None)
+        return "active", session.get("raw_data")
+    try:
+        candidate_raw_data = parse_candidate()
+    except Exception:
+        session["upload_failure_signature"] = signature
+        return "failed", None
+    session["uploaded_filename"] = filename
+    session["uploaded_file_signature"] = signature
+    session["raw_data"] = candidate_raw_data
+    session.pop("upload_failure_signature", None)
+    return "replaced", candidate_raw_data
+
+
+def resume_active_upload(session: Any) -> bool:
+    """Dismiss a failed replacement attempt while retaining the known active upload."""
+    if not isinstance(session.get("raw_data"), pd.DataFrame):
+        return False
+    session.pop("upload_failure_signature", None)
+    return True
+
+
+def apply_currency_presentation_change(session: Any, currency: str) -> None:
+    """Refresh row currency metadata and require a new currency-labelled workbook."""
+    transactions = session.get("standardised_transactions")
+    if isinstance(transactions, pd.DataFrame):
+        updated = transactions.copy()
+        updated["Currency"] = currency
+        session["standardised_transactions"] = updated
+    clear_wizard_export_state(session)
+
+
+def mapping_choice_index(
+    options: list[str],
+    saved_mapping: dict[str, str],
+    field: str,
+    detected_value: str,
+) -> int:
+    """Prefer a previously applied valid mapping over a fresh auto-detection."""
+    selected = saved_mapping.get(field, detected_value)
+    return column_select_index(options[1:], selected)
+
+
+def mapping_is_already_applied(session: Any, submitted_mapping: dict[str, str]) -> bool:
+    """Return whether reapplying this mapping would only rebuild identical work."""
+    return (
+        submitted_mapping == (session.get("selected_column_mapping") or {})
+        and isinstance(session.get("standardised_transactions"), pd.DataFrame)
+    )
+
+
+def is_client_setup_complete(client_setup: dict) -> bool:
+    """Return whether the existing required client setup values are ready."""
+    if workflow_type_from_setup(client_setup) is WorkflowType.ENTITY_FINANCE:
+        required_fields: tuple[str, ...] = ("client_company_name", "jurisdiction", "currency", "period_start", "period_end")
+        if validate_client_id(client_setup.get("client_id", "")) is not None:
+            return False
+        if any(not client_setup.get(field) for field in required_fields):
+            return False
+        try:
+            validate_entity_finance_config(client_setup.get("entity_finance_config", {}))
+            return client_setup["period_start"] <= client_setup["period_end"]
+        except (TypeError, ValueError):
+            return False
+    required_fields = (
+        "client_company_name",
+        "client_type",
+        "jurisdiction",
+        "currency",
+        "vat_registered",
+        "default_vat_rate",
+        "period_start",
+        "period_end",
+    )
+    if validate_client_id(client_setup.get("client_id", "")) is not None:
+        return False
+    if any(not client_setup.get(field) for field in required_fields):
+        return False
+    try:
+        return client_setup["period_start"] <= client_setup["period_end"]
+    except TypeError:
+        return False
+
+
+def is_step_complete(session: Any, step: int) -> bool:
+    """Return whether the workflow data required for a wizard step exists."""
+    if step == WIZARD_STEP_SETUP:
+        return is_client_setup_complete(session.get("client_setup", {}))
+    if step == WIZARD_STEP_UPLOAD:
+        return session.get("upload_failure_signature") is None and (
+            isinstance(session.get("raw_data"), pd.DataFrame) or isinstance(
+            session.get("standardised_transactions"), pd.DataFrame
+            )
+        )
+    if step == WIZARD_STEP_MAP:
+        return isinstance(session.get("standardised_transactions"), pd.DataFrame)
+    if step == WIZARD_STEP_REVIEW:
+        return current_review_is_complete(session)
+    if step == WIZARD_STEP_REPORTS:
+        return current_reports_are_valid(session)
+    if step == WIZARD_STEP_EXPORT:
+        return current_export_is_ready(session)
+    return False
+
+
+def highest_unlocked_step(session: Any) -> int:
+    """Return the highest wizard step reachable from current validated state."""
+    if workflow_type_from_setup(session.get("client_setup")) is WorkflowType.ENTITY_FINANCE:
+        # Entity Finance downstream behavior is deliberately unavailable in Phase 1.
+        return WIZARD_STEP_SETUP
+    if not is_step_complete(session, WIZARD_STEP_SETUP):
+        return WIZARD_STEP_SETUP
+    if not is_step_complete(session, WIZARD_STEP_UPLOAD):
+        return WIZARD_STEP_UPLOAD
+    if not is_step_complete(session, WIZARD_STEP_MAP):
+        return WIZARD_STEP_MAP
+    if not is_step_complete(session, WIZARD_STEP_REVIEW):
+        return WIZARD_STEP_REVIEW
+    if not is_step_complete(session, WIZARD_STEP_REPORTS):
+        return WIZARD_STEP_REPORTS
+    return WIZARD_STEP_EXPORT
+
+
+def is_step_unlocked(session: Any, step: int) -> bool:
+    """Return whether a step can be reached without bypassing workflow gating."""
+    return WIZARD_STEP_SETUP <= step <= highest_unlocked_step(session)
+
+
+def resolve_wizard_step(session: Any) -> int:
+    """Clamp a requested step to real session-state completion and unlock state."""
+    requested = session.get("wizard_current_step", WIZARD_STEP_SETUP)
+    if not isinstance(requested, int):
+        requested = WIZARD_STEP_SETUP
+    resolved = min(max(requested, WIZARD_STEP_SETUP), highest_unlocked_step(session))
+    session["wizard_current_step"] = resolved
+    return resolved
+
+
+def client_setup_invalidates_downstream(previous: dict, current: dict) -> bool:
+    """Return whether an edited setup changes normalized accounting context."""
+    material_fields = {
+        "client_id",
+        "client_type",
+        "jurisdiction",
+        "vat_registered",
+        "default_vat_rate",
+        "period_start",
+        "period_end",
+    }
+    return workflow_change_requires_reset(previous, current) or (bool(previous) and any(
+        previous.get(field) != current.get(field) for field in material_fields
+    ))
+
+
+def accounting_inputs_changed(
+    previous: pd.DataFrame | None,
+    current: pd.DataFrame,
+) -> bool:
+    """Return whether edits require journal and report regeneration."""
+    if previous is None or not previous.index.equals(current.index):
+        return previous is not None
+    # Compare every normalized field used by the transaction, journal, or
+    # workbook outputs. Currency is presentation metadata handled separately.
+    accounting_fields = REVIEW_SNAPSHOT_TRANSACTION_FIELDS
+    return any(
+        column in previous
+        and column in current
+        and not previous[column].equals(current[column])
+        for column in accounting_fields
+    )
+
+
+def show_engagement_status_message() -> None:
+    """Show a one-time save/load/new engagement status message."""
+    message = st.session_state.pop("engagement_status_message", None)
+    if not message:
+        return
+
+    level, text = message
+    if level == "success":
+        st.success(text)
+    elif level == "error":
+        st.error(text)
+
+
+def render_saved_engagements(client_setup: dict) -> None:
+    """Show save, load, and new engagement controls near Client Setup."""
+    st.subheader("Saved Engagements")
+    st.write(
+        "Save current work to reopen later, or load a previously saved engagement. "
+        "Journal entries, General Ledger, and Trial Balance are regenerated after loading."
+    )
+
+    show_engagement_status_message()
+
+    if st.session_state.get("engagement_overwrite_key"):
+        overwrite_key = st.session_state["engagement_overwrite_key"]
+        st.warning(
+            f"An engagement already exists at `{overwrite_key}`. "
+            "Confirm overwrite to replace the saved snapshot."
+        )
+        confirm_col, cancel_col = st.columns(2)
+        with confirm_col:
+            if st.button("Confirm Overwrite", key="confirm_overwrite_engagement"):
+                save_error = can_save_engagement(
+                    client_setup,
+                    st.session_state.get("standardised_transactions"),
+                )
+                if save_error:
+                    st.session_state.engagement_status_message = ("error", save_error)
+                else:
+                    try:
+                        engagement_key = save_engagement(
+                            client_setup,
+                            transactions_for_engagement_save(
+                                client_setup,
+                                st.session_state.get("standardised_transactions"),
+                            ),
+                            manual_vat_transaction_ids=st.session_state.get(
+                                "manual_vat_transaction_ids", []
+                            ),
+                        )
+                        st.session_state.active_engagement_key = engagement_key
+                        st.session_state.engagement_overwrite_key = None
+                        st.session_state.engagement_status_message = (
+                            "success",
+                            f"Saved engagement `{engagement_key}`.",
+                        )
+                    except (ValueError, OSError) as error:
+                        st.session_state.engagement_status_message = (
+                            "error",
+                            f"Could not save engagement: {error}",
+                        )
+                st.rerun()
+        with cancel_col:
+            if st.button("Cancel Save", key="cancel_overwrite_engagement"):
+                st.session_state.engagement_overwrite_key = None
+                st.rerun()
+        return
+
+    if st.session_state.get("confirm_new_engagement"):
+        st.warning(
+            "Starting a new engagement will clear the current session work. "
+            "Saved engagement files on disk are not deleted."
+        )
+        confirm_col, cancel_col = st.columns(2)
+        with confirm_col:
+            if st.button("Confirm New Engagement", key="confirm_new_engagement"):
+                reset_session_for_new_engagement(st.session_state)
+                st.session_state.engagement_status_message = (
+                    "success",
+                    "Started a new engagement.",
+                )
+                st.rerun()
+        with cancel_col:
+            if st.button("Cancel New Engagement", key="cancel_new_engagement"):
+                st.session_state.confirm_new_engagement = False
+                st.rerun()
+        return
+
+    try:
+        saved_records = list_engagements()
+    except OSError as error:
+        st.error(f"Could not list saved engagements: {error}")
+        saved_records = []
+
+    label_by_key = {
+        record["engagement_key"]: build_engagement_display_label(record)
+        for record in saved_records
+    }
+    engagement_keys = [record["engagement_key"] for record in saved_records]
+
+    save_error = can_save_engagement(
+        client_setup,
+        st.session_state.get("standardised_transactions"),
+    )
+
+    load_col, new_col, save_col = st.columns(3)
+
+    with load_col:
+        selected_key = st.selectbox(
+            "Saved engagement",
+            options=[""] + engagement_keys,
+            format_func=lambda key: label_by_key.get(key, "Select a saved engagement")
+            if key
+            else "Select a saved engagement",
+        )
+        if st.button("Load Engagement", key="load_engagement"):
+            if not selected_key:
+                st.error("Select a saved engagement to load.")
+            else:
+                try:
+                    loaded = load_engagement(selected_key)
+                    apply_loaded_engagement_to_session(st.session_state, loaded)
+                    st.session_state.engagement_status_message = (
+                        "success",
+                        f"Loaded engagement `{selected_key}`.",
+                    )
+                    st.rerun()
+                except (ValueError, OSError, FileNotFoundError) as error:
+                    st.error(f"Could not load engagement: {error}")
+
+    with new_col:
+        if st.button("New Engagement", key="new_engagement"):
+            if st.session_state.get("standardised_transactions") is not None:
+                st.session_state.confirm_new_engagement = True
+                st.rerun()
+            else:
+                reset_session_for_new_engagement(st.session_state)
+                st.session_state.engagement_status_message = (
+                    "success",
+                    "Started a new engagement.",
+                )
+                st.rerun()
+
+    with save_col:
+        if st.button(
+            "Save Engagement",
+            key="save_engagement",
+            disabled=save_error is not None,
+        ):
+            try:
+                engagement_key = current_engagement_key_from_setup(client_setup)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                if engagement_snapshot_exists(engagement_key):
+                    st.session_state.engagement_overwrite_key = engagement_key
+                    st.rerun()
+                else:
+                    try:
+                        saved_key = save_engagement(
+                            client_setup,
+                            transactions_for_engagement_save(
+                                client_setup,
+                                st.session_state.get("standardised_transactions"),
+                            ),
+                            manual_vat_transaction_ids=st.session_state.get(
+                                "manual_vat_transaction_ids", []
+                            ),
+                        )
+                        st.session_state.active_engagement_key = saved_key
+                        st.session_state.engagement_status_message = (
+                            "success",
+                            f"Saved engagement `{saved_key}`.",
+                        )
+                        st.rerun()
+                    except (ValueError, OSError) as error:
+                        st.error(f"Could not save engagement: {error}")
+
+    if save_error:
+        st.caption(save_error)
+
+    active_key = st.session_state.get("active_engagement_key")
+    if active_key:
+        st.caption(f"Active engagement key: `{active_key}`")
+
+
+def show_engagement_identity_warning(client_setup: dict) -> None:
+    """Warn when Client Setup no longer matches the loaded engagement identity."""
+    if engagement_identity_changed(st.session_state, client_setup):
+        st.warning(
+            "Client ID or accounting period has changed since this engagement was loaded "
+            "or last saved. Saving will create or target a different engagement."
+        )
+
+
+def configured_openai_api_key() -> str | None:
+    """Return an API key from the environment or ignored Streamlit secrets."""
+    environment_key = os.getenv("OPENAI_API_KEY")
+    if environment_key:
+        return environment_key
+    try:
+        secret_key = st.secrets.get("OPENAI_API_KEY")
+    except Exception:
+        return None
+    return str(secret_key) if secret_key else None
+
+
+def selected_development_simulation() -> str | None:
+    """Return an opt-in service-boundary fault only in development mode."""
+    if os.getenv("LUCKY_COOKIE_DEV_MODE", "").lower() != "true":
+        return None
+    with st.expander("Development-only AI failure simulation"):
+        simulation = st.selectbox(
+            "Simulate AI failure",
+            options=[
+                "None (disabled)",
+                "Missing API key",
+                "Timeout",
+                "Malformed structured output",
+                "Unsupported account recommendation",
+            ],
+            key="ai_development_failure_simulation",
+            help="This is local-only and does not expose API keys or alter bookkeeping data.",
+        )
+    return {
+        "Missing API key": "missing_api_key",
+        "Timeout": "timeout",
+        "Malformed structured output": "malformed_structured_output",
+        "Unsupported account recommendation": "unsupported_wtb_code",
+    }.get(simulation)
+
+
+def record_ai_run(
+    event: TelemetryRun,
+    *,
+    ai_validated_count: int,
+    ai_failed_validation_count: int,
+    ai_omitted_count: int,
+    api_call_count: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    api_status: str,
+    fallback_reason: FallbackReason | None,
+) -> None:
+    """Persist telemetry without allowing a local logging fault to break review."""
+    try:
+        finish_ai_run(
+            event,
+            ai_validated_count=ai_validated_count,
+            ai_failed_validation_count=ai_failed_validation_count,
+            ai_omitted_count=ai_omitted_count,
+            api_call_count=api_call_count,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            api_status=api_status,
+            fallback_reason=fallback_reason,
+        )
+    except Exception:
+        # The classification result remains safe even when optional local telemetry fails.
+        pass
+
+
+def show_unresolved_work_warning(
+    transactions: pd.DataFrame,
+    *,
+    before_action: str,
+) -> int:
+    """Warn that unresolved work is neither complete nor audit-ready."""
+    unresolved_count = int(
+        transactions["Account"].apply(is_unassigned_account).sum()
+    )
+    if unresolved_count:
+        st.warning(
+            f"{unresolved_count} unresolved or Suspense transaction(s) remain. "
+            "This engagement is not complete or audit-ready. Review these rows "
+            f"before {before_action}."
+        )
+    return unresolved_count
+
+
+def render_ai_classification_review(
+    transactions: pd.DataFrame,
+    client_setup: dict,
+    vat_options: list[str],
+) -> pd.DataFrame:
+    """Render unresolved-only AI proposals and apply human-confirmed choices."""
+    st.subheader("AI Classification Proposals")
+    unresolved = select_unresolved_transactions(transactions)
+    if unresolved.empty:
+        clear_ai_classification_state(st.session_state)
+        st.info("No unresolved transactions are eligible for AI classification.")
+        return transactions
+
+    st.caption(
+        "AI processes unresolved rows only. Suggestions do not change transactions "
+        "until you confirm them, and VAT amounts remain deterministically calculated."
+    )
+    batch = unresolved.head(AI_CLASSIFICATION_BATCH_SIZE)
+    if len(unresolved) > len(batch):
+        st.caption(
+            f"The next {len(batch)} of {len(unresolved)} unresolved transactions "
+            "will be classified in this batch."
+        )
+
+    development_simulation = selected_development_simulation()
+
+    if st.button("Classify unresolved with AI", key="classify_unresolved_with_ai"):
+        try:
+            telemetry_event = start_ai_run(
+                transactions,
+                client_id=str(client_setup.get("client_id", "unknown")),
+                engagement_key=st.session_state.get("active_engagement_key"),
+                unresolved_before_ai_count=len(unresolved),
+                ai_requested_count=len(batch),
+                model_name=configured_model_name(DEFAULT_OPENAI_MODEL),
+            )
+            with st.spinner("Preparing classification proposals..."):
+                result = run_unresolved_classification(
+                    batch,
+                    client_setup=client_setup,
+                    wtb_master=WTB_MASTER,
+                    transaction_types=TRANSACTION_TYPES,
+                    vat_options=vat_options,
+                    api_key=configured_openai_api_key(),
+                    development_simulation=development_simulation,
+                )
+        except OpenAIClassificationError as error:
+            record_ai_run(
+                telemetry_event,
+                ai_validated_count=0,
+                ai_failed_validation_count=error.failed_validation_count,
+                ai_omitted_count=error.omitted_count,
+                api_call_count=error.api_call_count,
+                input_tokens=error.input_tokens,
+                output_tokens=error.output_tokens,
+                api_status=error.api_status,
+                fallback_reason=cast(FallbackReason, error.reason),
+            )
+            st.warning(
+                "AI classification is currently unavailable. Your transactions have not "
+                "been changed and remain ready for manual review."
+            )
+        except Exception:
+            st.warning(
+                "AI classification is currently unavailable. Your transactions have not "
+                "been changed and remain ready for manual review."
+            )
+        else:
+            proposals = result.proposals
+            record_ai_run(
+                telemetry_event,
+                ai_validated_count=len(proposals),
+                ai_failed_validation_count=0,
+                ai_omitted_count=0,
+                api_call_count=1,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                api_status="completed",
+                fallback_reason=None,
+            )
+            st.session_state.ai_classification_proposals = [
+                proposal.to_dict() for proposal in proposals
+            ]
+            st.session_state.ai_classification_client_id = client_setup.get("client_id")
+            st.session_state.ai_classification_generation = st.session_state.get(
+                "ai_classification_generation", 0
+            ) + 1
+            st.session_state.ai_confirmation_draft = {}
+            st.rerun()
+
+    if (
+        st.session_state.get("ai_classification_client_id")
+        not in {None, client_setup.get("client_id")}
+    ):
+        clear_ai_classification_state(st.session_state)
+        st.warning("Client details changed, so prior AI proposals were discarded.")
+        return transactions
+
+    stored = st.session_state.get("ai_classification_proposals", [])
+    if not stored:
+        return transactions
+
+    proposals = [ClassificationProposal(**values) for values in stored]
+    proposal_by_id = {proposal.transaction_id: proposal for proposal in proposals}
+    account_name_by_code = dict(zip(WTB_MASTER["Code"], WTB_MASTER["Account Name"]))
+    current_by_id = {
+        str(row.get("Transaction ID")): row for _, row in transactions.iterrows()
+    }
+    review_rows = []
+    for proposal in proposals:
+        current = current_by_id.get(proposal.transaction_id)
+        if current is None:
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
+        if not proposal_matches_snapshot(
+            proposal,
+            current,
+            client_setup=client_setup,
+            transaction_types=TRANSACTION_TYPES,
+            vat_options=vat_options,
+            wtb_master=WTB_MASTER,
+        ):
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
+        review_rows.append(
+            {
+                "Confirm": False,
+                "Remember for client": False,
+                "Overwrite mapping": False,
+                "Transaction ID": proposal.transaction_id,
+                "Description": current.get("Description", ""),
+                "AI Status": proposal.status,
+                "Account": account_name_by_code.get(
+                    proposal.suggested_wtb_code, ""
+                ),
+                "Transaction Type": proposal.suggested_transaction_type or "",
+                "VAT Rate": proposal.suggested_vat_rate or "",
+                "Confidence": proposal.confidence,
+                "Reason": proposal.reason,
+            }
+        )
+
+    review_frame = pd.DataFrame(review_rows)
+    draft_by_id = st.session_state.get("ai_confirmation_draft", {})
+    for index, review_row in review_frame.iterrows():
+        draft = draft_by_id.get(str(review_row["Transaction ID"]), {})
+        for field in (
+            "Confirm",
+            "Remember for client",
+            "Overwrite mapping",
+            "Account",
+            "Transaction Type",
+            "VAT Rate",
+        ):
+            if field in draft:
+                review_frame.at[index, field] = draft[field]
+    editable_columns = {
+        "Confirm",
+        "Remember for client",
+        "Overwrite mapping",
+        "Account",
+        "Transaction Type",
+        "VAT Rate",
+    }
+    reviewed = st.data_editor(
+        review_frame,
+        key=(
+            "ai_classification_review_"
+            f"{st.session_state.get('ai_classification_generation', 0)}"
+        ),
+        num_rows="fixed",
+        use_container_width=True,
+        disabled=[
+            column for column in review_frame.columns if column not in editable_columns
+        ],
+        column_config={
+            "Confirm": st.column_config.CheckboxColumn("Confirm"),
+            "Remember for client": st.column_config.CheckboxColumn(
+                "Remember for client"
+            ),
+            "Overwrite mapping": st.column_config.CheckboxColumn(
+                "Overwrite mapping",
+                help="Explicitly replace a conflicting client mapping.",
+            ),
+            "Account": st.column_config.SelectboxColumn(
+                "Account", options=ACCOUNT_OPTIONS, required=False
+            ),
+            "Transaction Type": st.column_config.SelectboxColumn(
+                "Transaction Type", options=TRANSACTION_TYPE_OPTIONS, required=False
+            ),
+            "VAT Rate": st.column_config.SelectboxColumn(
+                "VAT Rate", options=[""] + vat_options, required=False
+            ),
+        },
+    )
+    st.session_state["ai_confirmation_draft"] = {
+        str(row["Transaction ID"]): {
+            field: row[field]
+            for field in (
+                "Confirm",
+                "Remember for client",
+                "Overwrite mapping",
+                "Account",
+                "Transaction Type",
+                "VAT Rate",
+            )
+        }
+        for _, row in reviewed.iterrows()
+    }
+
+    if st.button("Apply confirmed AI proposals", key="apply_confirmed_ai_proposals"):
+        if any(
+            proposal.transaction_id not in current_by_id
+            or not proposal_matches_snapshot(
+                proposal,
+                current_by_id[proposal.transaction_id],
+                client_setup=client_setup,
+                transaction_types=TRANSACTION_TYPES,
+                vat_options=vat_options,
+                wtb_master=WTB_MASTER,
+            )
+            for proposal in proposals
+        ):
+            clear_ai_classification_state(st.session_state)
+            st.warning("Transactions changed, so prior AI proposals were discarded.")
+            return transactions
+        updated = transactions.copy()
+        manual_vat_ids = set(st.session_state.get("manual_vat_transaction_ids", []))
+        applied_count = 0
+        errors = []
+
+        for _, reviewed_row in reviewed.iterrows():
+            if not bool(reviewed_row["Confirm"]):
+                continue
+            transaction_id = str(reviewed_row["Transaction ID"])
+            proposal = proposal_by_id[transaction_id]
+            account_name = str(reviewed_row["Account"] or "").strip()
+            wtb_code = WTB_CODE_BY_ACCOUNT.get(account_name, "")
+            remember = bool(reviewed_row["Remember for client"])
+            rule_applied = RULE_APPLIED_CLIENT_MAPPING if remember else AI_CONFIRMED_RULE
+
+            try:
+                candidate = apply_confirmed_classification(
+                    updated,
+                    proposal,
+                    final_wtb_code=wtb_code,
+                    final_transaction_type=str(
+                        reviewed_row["Transaction Type"] or ""
+                    ).strip(),
+                    final_vat_rate=str(reviewed_row["VAT Rate"] or "").strip(),
+                    wtb_master=WTB_MASTER,
+                    client_setup=client_setup,
+                    transaction_types=set(TRANSACTION_TYPES),
+                    vat_options=set(vat_options),
+                    rule_applied=rule_applied,
+                )
+                if remember:
+                    transaction_row = candidate.loc[
+                        candidate["Transaction ID"].astype(str) == transaction_id
+                    ].iloc[0]
+                    runtime_mapping_path = ensure_runtime_mapping_library(
+                        wtb_master=WTB_MASTER
+                    )
+                    remember_client_mapping(
+                        client_setup["client_id"],
+                        str(transaction_row["Description"]),
+                        wtb_code,
+                        path=runtime_mapping_path,
+                        wtb_master=WTB_MASTER,
+                        overwrite=bool(reviewed_row["Overwrite mapping"]),
+                    )
+            except (ValueError, OSError, MappingConflictError) as error:
+                errors.append(f"{transaction_id}: {error}")
+                continue
+
+            updated = candidate
+            matching_index = updated.index[
+                updated["Transaction ID"].astype(str) == transaction_id
+            ][0]
+            updated.at[matching_index, "Notes"] = append_note(
+                updated.at[matching_index, "Notes"],
+                "AI proposal confirmed by human.",
+            )
+            manual_vat_ids.add(transaction_id)
+            applied_count += 1
+
+        for error_message in errors:
+            st.error(error_message)
+        if applied_count:
+            updated = calculate_vat_amounts(updated)
+            st.session_state.standardised_transactions = updated
+            st.session_state.manual_vat_transaction_ids = list(manual_vat_ids)
+            st.session_state.journal_entries = None
+            clear_reporting_results()
+            clear_wizard_review_state(st.session_state)
+            clear_ai_classification_state(st.session_state)
+            st.success(f"Applied {applied_count} human-confirmed classification(s).")
+            st.rerun()
+
+    return transactions
+
+
+def render_review_step(client_setup: dict) -> None:
+    """Show the transaction review and AI classification step."""
+    st.subheader("Step 3 — Review & Categorise Transactions")
+    st.write(
+        "Edit transaction type, account, VAT rate, and notes in the table below. "
+        "Blank transaction type and account are auto-suggested from Description and Vendor. "
+        "VAT Rate is suggested from account and transaction type. "
+        "VAT Amount and Net Amount are calculated automatically."
+    )
+
+    transaction_vat_rates = get_vat_rate_options(
+        client_setup["jurisdiction"],
+        client_setup["vat_registered"],
+    )
+    transaction_vat_rate_options = (
+        transaction_vat_rates
+        if "" in transaction_vat_rates
+        else [""] + transaction_vat_rates
+    )
+
+    editor_disabled_columns = [
+        column
+        for column in EDITOR_VISIBLE_COLUMNS
+        if column not in EDITABLE_TRANSACTION_COLUMNS
+    ]
+
+    previous_transactions = st.session_state.standardised_transactions
+    # Suggest transaction type, account, and VAT rate before showing the editor
+    transactions_for_editor = apply_transaction_suggestions(
+        previous_transactions.copy()
+    )
+    transactions_for_editor = apply_vat_rate_suggestions(
+        transactions_for_editor,
+        client_setup,
+    )
+    editor_data = prepare_transactions_for_editor(
+        transactions_for_editor,
+        vat_rate_options=transaction_vat_rate_options,
+    )
+    currency_label = client_setup.get("currency", "EUR (€)")
+    editor_column_config = monetary_column_config(editor_data.columns, currency_label)
+    editor_column_config.update(
+        {
+            "Vendor / Customer": st.column_config.TextColumn("Vendor / Customer"),
+            "Invoice Number": st.column_config.TextColumn("Invoice Number"),
+            "Reference": st.column_config.TextColumn("Reference"),
+            "Transaction Type": st.column_config.SelectboxColumn(
+                "Transaction Type",
+                options=TRANSACTION_TYPE_OPTIONS,
+                required=False,
+            ),
+            "Account": st.column_config.SelectboxColumn(
+                "Account",
+                options=ACCOUNT_OPTIONS,
+                required=False,
+            ),
+            "VAT Rate": st.column_config.SelectboxColumn(
+                "VAT Rate",
+                options=transaction_vat_rate_options,
+                required=False,
+            ),
+            "Review Status": st.column_config.SelectboxColumn(
+                "Review Status",
+                options=REVIEW_STATUSES,
+                required=False,
+            ),
+            "Rule Applied": st.column_config.TextColumn("Rule Applied"),
+            "Notes": st.column_config.TextColumn("Notes"),
+        }
+    )
+
+    edited_visible = st.data_editor(
+        editor_data,
+        num_rows="fixed",
+        use_container_width=True,
+        disabled=editor_disabled_columns,
+        column_config=editor_column_config,
+    )
+
+    edited_transactions = apply_edited_transactions(
+        transactions_for_editor,
+        edited_visible,
+    )
+
+    # Remember manual VAT Rate changes before re-applying suggestions
+    track_manual_vat_edits(transactions_for_editor, edited_transactions)
+
+    # Suggest transaction type and account only where the user has not chosen values yet
+    edited_transactions = apply_transaction_suggestions(edited_transactions)
+    edited_transactions = apply_vat_rate_suggestions(
+        edited_transactions,
+        client_setup,
+    )
+
+    # Recalculate VAT amounts from the current VAT Rate on each row
+    transactions_with_vat = calculate_vat_amounts(edited_transactions)
+
+    # Any edited report input makes prior review completion and reports stale.
+    if accounting_inputs_changed(previous_transactions, transactions_with_vat):
+        reports_existed = any(
+            st.session_state.get(key) is not None
+            for key in (
+                "journal_entries",
+                "general_ledger",
+                "trial_balance",
+                "trial_balance_validation",
+            )
+        )
+        st.session_state.journal_entries = None
+        clear_reporting_results()
+        clear_wizard_review_state(st.session_state)
+        if reports_existed:
+            st.warning(
+                "Transaction classifications changed. Journal and reports must be regenerated."
+            )
+    elif st.session_state.get("journal_entries") is not None:
+        # Keep posting accounts on transactions after journal entries have been generated.
+        transactions_with_vat = apply_posting_accounts(transactions_with_vat)
+
+    st.session_state.standardised_transactions = transactions_with_vat
+
+    transactions_with_vat = render_ai_classification_review(
+        transactions_with_vat,
+        client_setup,
+        transaction_vat_rates,
+    )
+
+    show_transaction_metrics(transactions_with_vat, client_setup)
+
+    return
+
+
+def render_reports_step(client_setup: dict) -> None:
+    """Show journal, ledger, and trial-balance generation without re-rendering review."""
+    transactions = st.session_state.standardised_transactions
+    currency_label = client_setup.get("currency", "EUR (€)")
+    st.subheader("Step 4 — Journal & Reports")
+    show_unresolved_work_warning(transactions, before_action="generating journals")
+    if st.button("Generate Journal Entries"):
+        updated_transactions, journal_entries = generate_journal_entries(
+            transactions
+        )
+        st.session_state.standardised_transactions = updated_transactions
+        st.session_state.journal_entries = journal_entries
+        # Journal generation may add deterministic skip notes for zero or
+        # unparseable rows; retain review completion for that generated state.
+        record_review_completion(st.session_state)
+        clear_reporting_results()
+        st.success(
+            f"Generated {journal_entries['Entry No.'].nunique()} journal entries "
+            f"({len(journal_entries)} lines)."
+        )
+
+    if st.session_state.get("journal_entries") is not None:
+        st.subheader("Journal Entries")
+        st.dataframe(
+            st.session_state.journal_entries,
+            use_container_width=True,
+            hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.journal_entries.columns,
+                currency_label,
+            ),
+        )
+
+        if st.button("Generate General Ledger"):
+            st.session_state.general_ledger = generate_general_ledger(
+                st.session_state.journal_entries
+            )
+            st.session_state.trial_balance = None
+            st.session_state.trial_balance_validation = None
+            clear_wizard_report_state(st.session_state)
+            st.success(
+                f"Generated General Ledger with "
+                f"{len(st.session_state.general_ledger)} lines."
+            )
+
+    if st.session_state.get("general_ledger") is not None:
+        st.subheader("General Ledger")
+        st.dataframe(
+            st.session_state.general_ledger,
+            use_container_width=True,
+            hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.general_ledger.columns,
+                currency_label,
+            ),
+        )
+
+        if st.button("Generate Trial Balance"):
+            try:
+                st.session_state.trial_balance = generate_trial_balance(
+                    st.session_state.general_ledger
+                )
+            except ValueError as error:
+                st.session_state.trial_balance = None
+                st.session_state.trial_balance_validation = None
+                clear_wizard_report_state(st.session_state)
+                st.error(f"Trial Balance generation stopped: {error}")
+            else:
+                st.session_state.trial_balance_validation = validate_trial_balance(
+                    st.session_state.trial_balance
+                )
+                if bool(st.session_state.trial_balance_validation.get("balanced")):
+                    st.session_state.wizard_report_snapshot = report_input_snapshot(
+                        st.session_state
+                    )
+                    st.session_state.wizard_report_output_snapshot = report_output_snapshot(
+                        st.session_state
+                    )
+                else:
+                    clear_wizard_report_state(st.session_state)
+                st.success(
+                    f"Generated Trial Balance with "
+                    f"{len(st.session_state.trial_balance)} accounts."
+                )
+
+    if st.session_state.get("trial_balance") is not None:
+        st.subheader("Trial Balance")
+        st.dataframe(
+            st.session_state.trial_balance,
+            use_container_width=True,
+            hide_index=True,
+            column_config=monetary_column_config(
+                st.session_state.trial_balance.columns,
+                currency_label,
+            ),
+        )
+
+        show_trial_balance_validation(
+            st.session_state.trial_balance_validation,
+            client_setup,
+        )
+
+
+
+def render_export_step(client_setup: dict) -> None:
+    """Offer a snapshot-bound Draft or Final working-paper browser download."""
+    st.subheader("Step 5 — Export Working Paper")
+    st.write(
+        f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
+        f"({client_setup.get('currency', '')})."
+    )
+    export_mode = current_export_mode(st.session_state)
+    if export_mode is None:
+        st.error(
+            "Current Journal, General Ledger, and Trial Balance reports are required "
+            "before a working paper can be downloaded."
+        )
+        return
+
+    unresolved_count = blocking_unresolved_count(st.session_state)
+    if export_mode == "draft":
+        st.warning(
+            f"{unresolved_count} unresolved or Suspense transaction"
+            f"{'s remain' if unresolved_count != 1 else ' remains'}. "
+            "You can download a DRAFT working paper for review, but it is not audit-ready."
+        )
+    else:
+        st.success(
+            "All transactions have been reviewed and all reports are valid. "
+            "This working paper is ready for final download."
+        )
+
+    try:
+        payload = prepare_export_download(st.session_state, client_setup)
+    except Exception as error:
+        st.error(f"Could not prepare working paper download: {error}")
+        return
+    if payload is None:
+        st.error("The current reports changed before the download could be prepared.")
+        return
+
+    downloaded = st.download_button(
+        "Download Draft Working Paper"
+        if export_mode == "draft"
+        else "Download Final Working Paper",
+        data=payload["bytes"],
+        file_name=payload["filename"],
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        key="working_paper_download",
+    )
+    if downloaded and export_mode == "final":
+        if record_final_export_download(st.session_state, payload):
+            st.success("Final working paper download recorded.")
+        else:
+            st.warning("Reports changed before final download could be recorded. Regenerate it.")
+
+
+def _editor_records(frame: pd.DataFrame, fields: list[str]) -> list[dict[str, Any]]:
+    """Return JSON-safe editable records, dropping completely blank table rows."""
+    records: list[dict[str, Any]] = []
+    for record in frame.reindex(columns=fields).fillna("").to_dict("records"):
+        if any(str(value).strip() for value in record.values()):
+            records.append(cast(dict[str, Any], record))
+    return records
+
+
+def render_entity_finance_setup(saved_setup: dict) -> dict:
+    """Render Phase 1 configuration only; downstream Entity Finance remains locked."""
+    st.subheader("Entity Finance Setup")
+    st.caption("Configure reusable operational-finance foundations. Downstream workflow steps arrive in the next phase.")
+    existing = saved_setup.get("entity_finance_config")
+    config = existing if isinstance(existing, dict) else default_entity_finance_config()
+    business = config.get("business", {})
+    labels = config.get("entity_labels", {})
+    currencies = config.get("currencies", {})
+
+    with st.expander("B. Business Details", expanded=True):
+        left, right = st.columns(2)
+        with left:
+            client_id = normalize_client_id(st.text_input("Client ID", value=saved_setup.get("client_id", ""), key="entity_client_id"))
+            company_name = st.text_input("Company Name", value=saved_setup.get("client_company_name", ""), key="entity_company_name")
+            jurisdiction = st.selectbox("Country / Jurisdiction", JURISDICTIONS, index=JURISDICTIONS.index(saved_setup.get("jurisdiction", "Ireland")) if saved_setup.get("jurisdiction", "Ireland") in JURISDICTIONS else 0, key="entity_jurisdiction")
+        with right:
+            try:
+                normalized_financial_year_start = normalize_iso_date(
+                    business.get("financial_year_start"),
+                    "Financial Year Start",
+                    required=True,
+                )
+            except ValueError as error:
+                st.error(f"Entity Finance setup needs attention: {error}")
+                normalized_financial_year_start = date.today().replace(
+                    month=1, day=1
+                ).isoformat()
+            financial_year_start = st.date_input(
+                "Financial Year Start",
+                value=date.fromisoformat(cast(str, normalized_financial_year_start)),
+                key="entity_financial_year_start",
+            )
+            period_start = st.date_input("Reporting Period Start", value=saved_setup.get("period_start", date.today().replace(month=1, day=1)), key="entity_period_start")
+            period_end = st.date_input("Reporting Period End", value=saved_setup.get("period_end", date.today()), key="entity_period_end")
+            st.selectbox("Accounting Basis", ["Cash Basis", "Accrual Basis (future functionality)"], index=0, disabled=True, help="Only Cash Basis is implemented in this phase.")
+
+    with st.expander("C. What You Track", expanded=True):
+        type_values = [item.value for item in EntityType]
+        selected_type = st.selectbox("Entity Type", type_values, index=type_values.index(labels.get("entity_type", "Trip")) if labels.get("entity_type", "Trip") in type_values else 0)
+        defaults = default_entity_labels(selected_type)
+        label_left, label_right = st.columns(2)
+        with label_left:
+            singular = st.text_input("Entity singular label", value=labels.get("singular_label") if selected_type == "Custom" else defaults.singular_label)
+            plural = st.text_input("Entity plural label", value=labels.get("plural_label") if selected_type == "Custom" else defaults.plural_label)
+        with label_right:
+            identifier = st.text_input("Entity ID label", value=labels.get("id_label") if selected_type == "Custom" else defaults.id_label)
+            name_label = st.text_input("Entity name label", value=labels.get("name_label") if selected_type == "Custom" else defaults.name_label)
+
+    with st.expander("D. Profitability"):
+        profitability = config.get("profitability", {})
+        track_profitability = st.checkbox("Track entity profitability", value=bool(profitability.get("track_entity_profitability", True)))
+        direct_cost_label = st.text_input("Direct cost label", value=profitability.get("direct_cost_label", "Direct Costs"))
+        overhead_label = st.text_input("Overhead label", value=profitability.get("overhead_label", "Business Overheads"))
+        include_overheads = st.checkbox("Include overheads in entity margin", value=bool(profitability.get("include_overheads_in_entity_margin", False)), disabled=True, help="Automatic allocation is not implemented in this phase.")
+        unassigned_behavior = st.selectbox("Default unassigned entity behavior", ["Keep visible for review", "Leave unassigned"], index=0)
+
+    with st.expander("E. Bank Accounts and Opening Balances"):
+        account_fields = ["account_id", "account_name", "institution", "currency", "opening_balance", "opening_balance_date", "account_type", "active"]
+        accounts = st.data_editor(pd.DataFrame(config.get("bank_accounts", []), columns=account_fields), num_rows="dynamic", use_container_width=True, key="entity_bank_accounts")
+
+    with st.expander("F. Currency and FX"):
+        currency_options = list(SUPPORTED_CURRENCIES)
+        supported = st.multiselect("Supported Transaction Currencies", currency_options, default=currencies.get("supported_transaction_currencies", ["CAD"]))
+        base_currency = st.selectbox("Base / Reporting Currency", supported or currency_options, index=(supported or currency_options).index(currencies.get("base_currency")) if currencies.get("base_currency") in (supported or currency_options) else 0)
+        fx_values = [item.value for item in FXMethod]
+        fx_method = st.selectbox("FX Method", fx_values, index=fx_values.index(currencies.get("fx_method", FXMethod.MANUAL_TRANSACTION_RATE.value)) if currencies.get("fx_method") in fx_values else 0)
+        st.info("Original amounts stay in original currency. Consolidated revenue, expenses, and profit need a selected conversion method; currencies are never added together without conversion.")
+        fx_fields = ["from_currency", "to_currency", "rate", "effective_date", "rate_type", "source_notes"]
+        fx_rates = st.data_editor(pd.DataFrame(config.get("fx_rates", []), columns=fx_fields), num_rows="dynamic", use_container_width=True, key="entity_fx_rates")
+
+    with st.expander(f"G. {plural or 'Entity'} Master"):
+        entity_fields = ["entity_id", "entity_name", "entity_type", "status", "start_date", "end_date", "counterparty", "default_currency", "notes", "active"]
+        status_options_text = st.text_input(
+            "Entity status options (comma separated)",
+            value=", ".join(config.get("entity_status_options", ["Planned", "Open", "Completed", "Cancelled"])),
+        )
+        entities = st.data_editor(pd.DataFrame(config.get("entity_master", []), columns=entity_fields), num_rows="dynamic", use_container_width=True, key="entity_master")
+        st.caption(f"Inactive or Cancelled {plural or 'entities'} remain historically reportable and require a future usage warning before matching.")
+
+    with st.expander("H. Data Quality Checks"):
+        data_quality = config.get("data_quality", {})
+        data_quality_values = {key: st.checkbox(key.replace("_", " ").title(), value=bool(data_quality.get(key, True)), key=f"entity_quality_{key}") for key in ("require_entity_id", "detect_missing_entity_ids", "detect_potential_duplicates", "detect_inactive_entity_usage", "detect_unknown_bank_accounts", "detect_missing_fx_rates", "detect_loss_making_entities")}
+
+    with st.expander("I. Outputs and Workbook Preferences"):
+        selected_outputs = cast(
+            list[str],
+            st.multiselect("Desired outputs", sorted(OUTPUT_OPTIONS), default=config.get("output_preferences", [])),
+        )
+        preferences = config.get("workbook_preferences", {})
+        workbook_preferences = {key: st.checkbox(key.replace("_", " ").title(), value=bool(preferences.get(key, True)), key=f"entity_workbook_{key}") for key in ("protect_formula_cells", "allow_input_cell_editing", "include_instructions_sheet", "highlight_required_input_cells", "highlight_unresolved_transactions")}
+
+    entity_config = {
+        "version": 1,
+        "business": {"financial_year_start": financial_year_start.isoformat(), "accounting_basis": "Cash Basis"},
+        "entity_labels": {"entity_type": selected_type, "singular_label": singular, "plural_label": plural, "id_label": identifier, "name_label": name_label},
+        "profitability": {"track_entity_profitability": track_profitability, "direct_cost_label": direct_cost_label, "overhead_label": overhead_label, "include_overheads_in_entity_margin": include_overheads, "default_unassigned_entity_behavior": unassigned_behavior},
+        "bank_accounts": _editor_records(accounts, account_fields),
+        "currencies": {"base_currency": base_currency, "supported_transaction_currencies": supported, "fx_method": fx_method},
+        "fx_rates": _editor_records(fx_rates, fx_fields),
+        "entity_master": _editor_records(entities, entity_fields),
+        "entity_status_options": [item.strip() for item in status_options_text.split(",") if item.strip()],
+        "transaction_rules": {"require_entity_id_for_entity_scope": data_quality_values["require_entity_id"]},
+        "data_quality": data_quality_values,
+        "output_preferences": selected_outputs,
+        "workbook_preferences": workbook_preferences,
+    }
+    setup = {"workflow_type": WorkflowType.ENTITY_FINANCE.value, "client_id": client_id, "client_company_name": company_name, "jurisdiction": jurisdiction, "currency": base_currency, "period_start": period_start, "period_end": period_end, "entity_finance_config": entity_config}
+    try:
+        validate_entity_finance_config(entity_config)
+        setup_valid = validate_client_id(client_id) is None and bool(company_name.strip()) and period_start <= period_end
+    except ValueError as error:
+        setup_valid = False
+        st.error(f"Entity Finance setup needs attention: {error}")
+    if not setup_valid:
+        st.warning("Complete the required Entity Finance setup before future workflow steps are unlocked.")
+    st.subheader("Setup Summary")
+    bank_count = len(cast(list[dict[str, Any]], entity_config["bank_accounts"]))
+    entity_count = len(cast(list[dict[str, Any]], entity_config["entity_master"]))
+    st.write(f"Workflow: Entity Finance · Tracking Unit: {singular or 'Custom'} · Base Currency: {base_currency} · Bank Accounts: {bank_count} · {plural or 'Entities'}: {entity_count} · FX Method: {fx_method} · Selected Outputs: {', '.join(selected_outputs) or 'None'}")
+    previous = st.session_state.get("client_setup", {})
+    if workflow_change_requires_reset(previous, setup):
+        clear_mapped_results()
+        st.session_state.active_engagement_key = None
+        st.session_state.wizard_current_step = WIZARD_STEP_SETUP
+        st.warning("Workflow Type changed. Incompatible downstream work was cleared; reusable company details were retained.")
+    st.session_state.client_setup = setup
+    return setup
 
 
 def render_client_setup() -> dict:
@@ -1870,7 +3737,17 @@ def render_client_setup() -> dict:
         "These settings drive currency, VAT options, and the export summary."
     )
 
-    saved_setup = st.session_state.client_setup
+    saved_setup = normalize_client_setup_dates(st.session_state.client_setup or {})
+
+    workflow_values = [item.value for item in WorkflowType]
+    selected_workflow = st.selectbox(
+        "Workflow Type",
+        workflow_values,
+        index=workflow_values.index(workflow_type_from_setup(saved_setup).value),
+        help="Accounting Review preserves the existing bookkeeping workflow. Entity Finance is configuration-only in this phase.",
+    )
+    if selected_workflow == WorkflowType.ENTITY_FINANCE.value:
+        return render_entity_finance_setup(saved_setup)
 
     # -----------------------------------------------------------------------
     # A. Client Information
@@ -2023,6 +3900,7 @@ def render_client_setup() -> dict:
         )
 
     client_setup = {
+        "workflow_type": WorkflowType.ACCOUNTING_REVIEW.value,
         "client_id": client_id,
         "client_company_name": client_company_name,
         "client_type": client_type,
@@ -2035,6 +3913,25 @@ def render_client_setup() -> dict:
         "period_end": period_end,
     }
 
+    previous_setup = st.session_state.get("client_setup", {})
+    currency_changed = (
+        bool(previous_setup)
+        and previous_setup.get("currency") != client_setup.get("currency")
+    )
+    if (
+        client_setup_invalidates_downstream(previous_setup, client_setup)
+        and st.session_state.get("standardised_transactions") is not None
+    ):
+        clear_mapped_results()
+        st.warning(
+            "Client setup changed. Transaction review and reporting outputs must be regenerated."
+        )
+    elif currency_changed and st.session_state.get("standardised_transactions") is not None:
+        apply_currency_presentation_change(st.session_state, client_setup["currency"])
+        st.warning(
+            "Currency changed. Accounting reports were preserved, but regenerate the "
+            "working paper export to update its currency presentation."
+        )
     st.session_state.client_setup = client_setup
     return client_setup
 
@@ -2059,6 +3956,78 @@ def show_transaction_metrics(transactions: pd.DataFrame, client_setup: dict) -> 
     )
 
 
+def render_wizard_stepper(current_step: int) -> None:
+    """Render workflow-aware navigation without bypassing completion gates."""
+    steps = wizard_steps_for_workflow(st.session_state.get("client_setup"))
+    st.caption(f"Step {current_step + 1} of {len(steps)}")
+    columns = st.columns(len(steps))
+    for column, (step, full_label, short_label) in zip(columns, steps):
+        unlocked = is_step_unlocked(st.session_state, step)
+        completed = is_step_complete(st.session_state, step)
+        if step == current_step:
+            label = f"● {short_label}\nCurrent"
+        elif not unlocked:
+            label = f"🔒 {short_label}\nLocked"
+        elif completed:
+            label = f"✓ {short_label}"
+        else:
+            label = f"→ {short_label}"
+        with column:
+            if st.button(
+                label,
+                key=f"wizard_step_{step}",
+                disabled=step == current_step or not unlocked,
+                use_container_width=True,
+                help=full_label,
+            ):
+                st.session_state.wizard_current_step = step
+                st.rerun()
+
+
+def render_wizard_navigation(current_step: int) -> None:
+    """Render Back/Next controls without changing accounting state on navigation."""
+    if workflow_type_from_setup(st.session_state.get("client_setup")) is WorkflowType.ENTITY_FINANCE:
+        st.info("Entity Finance downstream steps are coming in the next phase. Your validated setup is retained for persistence and future workflow configuration.")
+        return
+    next_labels = {
+        WIZARD_STEP_SETUP: "Next: Upload Transactions",
+        WIZARD_STEP_UPLOAD: "Next: Map Columns",
+        WIZARD_STEP_MAP: "Next: Review Transactions",
+        WIZARD_STEP_REVIEW: "Next: Journal & Reports",
+        WIZARD_STEP_REPORTS: "Next: Export Working Paper",
+    }
+    back_labels = {
+        WIZARD_STEP_UPLOAD: "Back: Client Setup",
+        WIZARD_STEP_MAP: "Back: Upload Transactions",
+        WIZARD_STEP_REVIEW: "Back: Map Columns",
+        WIZARD_STEP_REPORTS: "Back: Review & Categorise",
+        WIZARD_STEP_EXPORT: "Back: Journal & Reports",
+    }
+    st.divider()
+    back_column, _, next_column = st.columns([1, 3, 1])
+    if current_step in back_labels:
+        with back_column:
+            if st.button(back_labels[current_step], key=f"wizard_back_{current_step}"):
+                st.session_state.wizard_current_step = current_step - 1
+                st.rerun()
+    if current_step in next_labels:
+        next_step = current_step + 1
+        can_continue = is_step_unlocked(st.session_state, next_step)
+        if current_step == WIZARD_STEP_REVIEW:
+            can_continue = current_review_is_ready(st.session_state)
+        with next_column:
+            if st.button(
+                next_labels[current_step],
+                key=f"wizard_next_{current_step}",
+                disabled=not can_continue,
+            ):
+                if current_step == WIZARD_STEP_REVIEW:
+                    if not record_review_completion(st.session_state):
+                        return
+                st.session_state.wizard_current_step = next_step
+                st.rerun()
+
+
 # ---------------------------------------------------------------------------
 # Streamlit page setup
 # ---------------------------------------------------------------------------
@@ -2071,47 +4040,100 @@ st.set_page_config(
 
 if "client_setup" not in st.session_state:
     st.session_state.client_setup = {}
+if "active_engagement_key" not in st.session_state:
+    st.session_state.active_engagement_key = None
+if "engagement_overwrite_key" not in st.session_state:
+    st.session_state.engagement_overwrite_key = None
+if "confirm_new_engagement" not in st.session_state:
+    st.session_state.confirm_new_engagement = False
+if "manual_vat_transaction_ids" not in st.session_state:
+    st.session_state.manual_vat_transaction_ids = []
+if "ai_classification_proposals" not in st.session_state:
+    st.session_state.ai_classification_proposals = []
+if "ai_classification_client_id" not in st.session_state:
+    st.session_state.ai_classification_client_id = None
+if "ai_classification_generation" not in st.session_state:
+    st.session_state.ai_classification_generation = 0
+if "wizard_current_step" not in st.session_state:
+    st.session_state.wizard_current_step = WIZARD_STEP_SETUP
+if "wizard_review_complete" not in st.session_state:
+    st.session_state.wizard_review_complete = False
+if "wizard_review_snapshot" not in st.session_state:
+    st.session_state.wizard_review_snapshot = None
+if "wizard_report_snapshot" not in st.session_state:
+    st.session_state.wizard_report_snapshot = None
+if "wizard_report_output_snapshot" not in st.session_state:
+    st.session_state.wizard_report_output_snapshot = None
+if "wizard_export_snapshot" not in st.session_state:
+    st.session_state.wizard_export_snapshot = None
+if "export_ready" not in st.session_state:
+    st.session_state.export_ready = False
+if "selected_column_mapping" not in st.session_state:
+    st.session_state.selected_column_mapping = None
+if "ai_confirmation_draft" not in st.session_state:
+    st.session_state.ai_confirmation_draft = {}
 
 st.title("🍪 Lucky Cookie Bookkeeper")
 st.caption(
     "Personal AI Finance Operating System for bookkeeping and Upwork accounting work."
 )
 
-client_setup = render_client_setup()
+client_setup = st.session_state.client_setup
+render_saved_engagements(client_setup)
+show_engagement_identity_warning(client_setup)
 
+current_step = resolve_wizard_step(st.session_state)
+render_wizard_stepper(current_step)
 st.divider()
 
-# A valid Client ID is required before any downstream workflow
-if validate_client_id(client_setup.get("client_id", "")) is not None:
-    st.error("Enter a valid Client ID in Client Setup to continue.")
-    st.stop()
-
-# ---------------------------------------------------------------------------
-# File upload
-# ---------------------------------------------------------------------------
-
-uploaded_file = st.file_uploader(
-    "Upload bank transactions (CSV or Excel)",
-    type=["csv", "xlsx", "xls"],
-)
-
-if uploaded_file is not None:
-    if st.session_state.get("uploaded_filename") != uploaded_file.name:
-        try:
-            st.session_state.uploaded_filename = uploaded_file.name
-            st.session_state.raw_data = load_uploaded_file(uploaded_file)
+if current_step == WIZARD_STEP_SETUP:
+    client_setup = render_client_setup()
+elif current_step == WIZARD_STEP_UPLOAD:
+    st.subheader("Step 1 — Upload Transactions")
+    uploaded_file = st.file_uploader(
+        "Upload bank transactions (CSV or Excel)", type=["csv", "xlsx", "xls"]
+    )
+    if uploaded_file is not None:
+        upload_status, candidate_raw_data = stage_uploaded_file(
+            st.session_state,
+            uploaded_file.name,
+            uploaded_file.getvalue(),
+            lambda: load_uploaded_file(uploaded_file),
+        )
+        if upload_status == "replaced":
             clear_mapped_results()
-        except Exception as error:
-            st.error(f"Could not read the file: {error}")
-            st.stop()
+            st.warning(
+                "The uploaded file changed. Column mappings and downstream reports have been reset."
+            )
+        elif upload_status == "failed":
+            active_name = st.session_state.get("uploaded_filename", "the prior upload")
+            st.error(
+                f"Could not read `{uploaded_file.name}`. It was not applied; "
+                f"`{active_name}` remains the active upload."
+            )
+        if upload_status in {"active", "replaced"} and isinstance(
+            candidate_raw_data, pd.DataFrame
+        ):
+            st.success("Upload parsed successfully. Continue to map its columns.")
+            st.dataframe(st.session_state.raw_data, use_container_width=True, hide_index=True)
+    else:
+        stage_uploaded_file(st.session_state, None, None, lambda: None)
+        if st.session_state.get("upload_failure_signature") is not None:
+            active_name = st.session_state.get("uploaded_filename", "the prior upload")
+            st.warning(
+                f"Active upload: `{active_name}`. The failed replacement was not applied."
+            )
+            if st.button("Resume previous upload", key="resume_previous_upload"):
+                if resume_active_upload(st.session_state):
+                    st.rerun()
+        elif st.session_state.get("raw_data") is not None:
+            st.info("A parsed upload is already available. You may continue to mapping.")
 
+elif current_step == WIZARD_STEP_MAP and isinstance(
+    st.session_state.get("raw_data"), pd.DataFrame
+):
     raw_data = st.session_state.raw_data
     source_columns = list(raw_data.columns)
-
-    st.subheader("Uploaded Data")
-    st.write("This is the raw file before any column mapping.")
-    st.dataframe(raw_data, use_container_width=True, hide_index=True)
-
     st.subheader("Step 2 — Map Columns")
     st.write(
         "Map the uploaded columns to Lucky Cookie's standard transaction layout. "
@@ -2120,6 +4142,7 @@ if uploaded_file is not None:
 
     column_choices = column_dropdown_options(source_columns)
     detected_amount_mapping = detect_amount_mapping(source_columns)
+    saved_mapping = st.session_state.get("selected_column_mapping") or {}
 
     mapping_col_left, mapping_col_right = st.columns(2)
 
@@ -2129,14 +4152,23 @@ if uploaded_file is not None:
         date_column = st.selectbox(
             "Date column",
             options=column_choices,
-            index=column_select_index(source_columns, guess_column(source_columns, COLUMN_HINTS["date"])),
+            key="wizard_mapping_date_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "date_column",
+                guess_column(source_columns, COLUMN_HINTS["date"]),
+            ),
         )
 
         description_column = st.selectbox(
             "Description column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_description_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "description_column",
                 guess_column(source_columns, COLUMN_HINTS["description"]),
             ),
         )
@@ -2144,7 +4176,11 @@ if uploaded_file is not None:
         amount_mode = st.radio(
             "How are amounts stored in this file?",
             options=[AMOUNT_MODE_SINGLE, AMOUNT_MODE_SPLIT],
-            index=0 if detected_amount_mapping["amount_mode"] == AMOUNT_MODE_SINGLE else 1,
+            key="wizard_mapping_amount_mode",
+            index=0
+            if saved_mapping.get("amount_mode", detected_amount_mapping["amount_mode"])
+            == AMOUNT_MODE_SINGLE
+            else 1,
             horizontal=True,
         )
 
@@ -2156,8 +4192,11 @@ if uploaded_file is not None:
             amount_column = st.selectbox(
                 "Amount column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_amount_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "amount_column",
                     detected_amount_mapping["amount_column"],
                 ),
             )
@@ -2165,8 +4204,11 @@ if uploaded_file is not None:
             money_in_column = st.selectbox(
                 "Money In column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_money_in_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "money_in_column",
                     detected_amount_mapping["money_in_column"],
                 ),
             )
@@ -2174,8 +4216,11 @@ if uploaded_file is not None:
             money_out_column = st.selectbox(
                 "Money Out column",
                 options=column_choices,
-                index=column_select_index(
-                    source_columns,
+                key="wizard_mapping_money_out_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "money_out_column",
                     detected_amount_mapping["money_out_column"],
                 ),
             )
@@ -2186,8 +4231,11 @@ if uploaded_file is not None:
         reference_column = st.selectbox(
             "Reference column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_reference_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "reference_column",
                 guess_column(source_columns, COLUMN_HINTS["reference"]),
             ),
         )
@@ -2195,8 +4243,11 @@ if uploaded_file is not None:
         vendor_column = st.selectbox(
             "Vendor / Customer column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_vendor_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "vendor_column",
                 guess_column(source_columns, COLUMN_HINTS["vendor"]),
             ),
         )
@@ -2204,8 +4255,11 @@ if uploaded_file is not None:
         invoice_column = st.selectbox(
             "Invoice Number column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_invoice_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "invoice_column",
                 guess_column(source_columns, COLUMN_HINTS["invoice"]),
             ),
         )
@@ -2213,8 +4267,11 @@ if uploaded_file is not None:
         balance_column = st.selectbox(
             "Balance column",
             options=column_choices,
-            index=column_select_index(
-                source_columns,
+            key="wizard_mapping_balance_column",
+            index=mapping_choice_index(
+                column_choices,
+                saved_mapping,
+                "balance_column",
                 guess_column(source_columns, COLUMN_HINTS["balance"]),
             ),
         )
@@ -2252,15 +4309,39 @@ if uploaded_file is not None:
     else:
         st.success("Ready to apply mapping")
 
+    submitted_mapping = {
+        "date_column": date_column,
+        "description_column": description_column,
+        "reference_column": reference_column,
+        "vendor_column": vendor_column,
+        "invoice_column": invoice_column,
+        "balance_column": balance_column,
+        "amount_mode": amount_mode,
+        "amount_column": amount_column,
+        "money_in_column": money_in_column,
+        "money_out_column": money_out_column,
+    }
+    mapping_unchanged = mapping_is_already_applied(
+        st.session_state, submitted_mapping
+    )
+    if mapping_unchanged:
+        st.info("This mapping is already applied. Existing review and reports are preserved.")
+
     if st.button(
         "Apply Column Mapping",
         type="primary",
-        disabled=bool(missing_required_fields),
+        disabled=bool(missing_required_fields) or mapping_unchanged,
     ):
         # Mapping Library errors must stop the workflow, never be ignored
         try:
-            global_mapping, client_mapping = load_mapping_library(wtb_master=WTB_MASTER)
-        except ValueError as error:
+            mapping_library_path = ensure_runtime_mapping_library(
+                wtb_master=WTB_MASTER
+            )
+            global_mapping, client_mapping = load_mapping_library(
+                mapping_library_path,
+                wtb_master=WTB_MASTER,
+            )
+        except (ValueError, OSError) as error:
             st.error(f"Mapping Library error: {error}")
             st.stop()
 
@@ -2315,206 +4396,22 @@ if uploaded_file is not None:
         mapped_transactions = apply_transaction_suggestions(mapped_transactions)
         mapped_transactions = apply_vat_rate_suggestions(mapped_transactions, client_setup)
         st.session_state.standardised_transactions = calculate_vat_amounts(mapped_transactions)
+        st.session_state.selected_column_mapping = submitted_mapping
         st.session_state.manual_vat_transaction_ids = []
         st.session_state.journal_entries = None
+        st.session_state.active_engagement_key = None
+        clear_wizard_review_state(st.session_state)
         clear_reporting_results()
-        st.success("Column mapping applied. Review the standardised transactions below.")
+        clear_ai_classification_state(st.session_state)
+        st.success("Column mapping applied. Review and reporting outputs must be regenerated.")
 
-    if st.session_state.get("standardised_transactions") is not None:
-        st.subheader("Step 3 — Review & Categorise Transactions")
-        st.write(
-            "Edit transaction type, account, VAT rate, and notes in the table below. "
-            "Blank transaction type and account are auto-suggested from Description and Vendor. "
-            "VAT Rate is suggested from account and transaction type. "
-            "VAT Amount and Net Amount are calculated automatically."
-        )
+elif current_step == WIZARD_STEP_MAP:
+    st.info("Upload and parse a transaction file before mapping columns.")
+elif current_step == WIZARD_STEP_REVIEW:
+    render_review_step(client_setup)
+elif current_step == WIZARD_STEP_REPORTS:
+    render_reports_step(client_setup)
+elif current_step == WIZARD_STEP_EXPORT:
+    render_export_step(client_setup)
 
-        transaction_vat_rates = get_vat_rate_options(
-            client_setup["jurisdiction"],
-            client_setup["vat_registered"],
-        )
-        transaction_vat_rate_options = (
-            transaction_vat_rates
-            if "" in transaction_vat_rates
-            else [""] + transaction_vat_rates
-        )
-
-        editor_disabled_columns = [
-            column
-            for column in EDITOR_VISIBLE_COLUMNS
-            if column not in EDITABLE_TRANSACTION_COLUMNS
-        ]
-
-        # Suggest transaction type, account, and VAT rate before showing the editor
-        transactions_for_editor = apply_transaction_suggestions(
-            st.session_state.standardised_transactions.copy()
-        )
-        transactions_for_editor = apply_vat_rate_suggestions(
-            transactions_for_editor,
-            client_setup,
-        )
-        editor_data = prepare_transactions_for_editor(
-            transactions_for_editor,
-            vat_rate_options=transaction_vat_rate_options,
-        )
-
-        edited_visible = st.data_editor(
-            editor_data,
-            num_rows="fixed",
-            use_container_width=True,
-            disabled=editor_disabled_columns,
-            column_config={
-                "Vendor / Customer": st.column_config.TextColumn("Vendor / Customer"),
-                "Invoice Number": st.column_config.TextColumn("Invoice Number"),
-                "Reference": st.column_config.TextColumn("Reference"),
-                "Transaction Type": st.column_config.SelectboxColumn(
-                    "Transaction Type",
-                    options=TRANSACTION_TYPE_OPTIONS,
-                    required=False,
-                ),
-                "Account": st.column_config.SelectboxColumn(
-                    "Account",
-                    options=ACCOUNT_OPTIONS,
-                    required=False,
-                ),
-                "VAT Rate": st.column_config.SelectboxColumn(
-                    "VAT Rate",
-                    options=transaction_vat_rate_options,
-                    required=False,
-                ),
-                "VAT Amount": st.column_config.NumberColumn("VAT Amount", format="%.2f"),
-                "Net Amount": st.column_config.NumberColumn("Net Amount", format="%.2f"),
-                "Bank Balance": st.column_config.NumberColumn("Bank Balance", format="%.2f"),
-                "Review Status": st.column_config.SelectboxColumn(
-                    "Review Status",
-                    options=REVIEW_STATUSES,
-                    required=False,
-                ),
-                "Rule Applied": st.column_config.TextColumn("Rule Applied"),
-                "Notes": st.column_config.TextColumn("Notes"),
-            },
-        )
-
-        edited_transactions = apply_edited_transactions(
-            transactions_for_editor,
-            edited_visible,
-        )
-
-        # Remember manual VAT Rate changes before re-applying suggestions
-        track_manual_vat_edits(transactions_for_editor, edited_transactions)
-
-        # Suggest transaction type and account only where the user has not chosen values yet
-        edited_transactions = apply_transaction_suggestions(edited_transactions)
-        edited_transactions = apply_vat_rate_suggestions(
-            edited_transactions,
-            client_setup,
-        )
-
-        # Recalculate VAT amounts from the current VAT Rate on each row
-        transactions_with_vat = calculate_vat_amounts(edited_transactions)
-
-        # Keep posting accounts on transactions after journal entries have been generated
-        if st.session_state.get("journal_entries") is not None:
-            transactions_with_vat = apply_posting_accounts(transactions_with_vat)
-
-        st.session_state.standardised_transactions = transactions_with_vat
-
-        show_transaction_metrics(transactions_with_vat, client_setup)
-
-        if st.button("Generate Journal Entries"):
-            updated_transactions, journal_entries = generate_journal_entries(
-                transactions_with_vat
-            )
-            st.session_state.standardised_transactions = updated_transactions
-            st.session_state.journal_entries = journal_entries
-            clear_reporting_results()
-            st.success(
-                f"Generated {journal_entries['Entry No.'].nunique()} journal entries "
-                f"({len(journal_entries)} lines)."
-            )
-
-        if st.session_state.get("journal_entries") is not None:
-            st.subheader("Journal Entries")
-            st.dataframe(
-                st.session_state.journal_entries,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            if st.button("Generate General Ledger"):
-                st.session_state.general_ledger = generate_general_ledger(
-                    st.session_state.journal_entries
-                )
-                st.session_state.trial_balance = None
-                st.session_state.trial_balance_validation = None
-                st.success(
-                    f"Generated General Ledger with "
-                    f"{len(st.session_state.general_ledger)} lines."
-                )
-
-        if st.session_state.get("general_ledger") is not None:
-            st.subheader("General Ledger")
-            st.dataframe(
-                st.session_state.general_ledger,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            if st.button("Generate Trial Balance"):
-                try:
-                    st.session_state.trial_balance = generate_trial_balance(
-                        st.session_state.general_ledger
-                    )
-                except ValueError as error:
-                    st.session_state.trial_balance = None
-                    st.session_state.trial_balance_validation = None
-                    st.error(f"Trial Balance generation stopped: {error}")
-                else:
-                    st.session_state.trial_balance_validation = validate_trial_balance(
-                        st.session_state.trial_balance
-                    )
-                    st.success(
-                        f"Generated Trial Balance with "
-                        f"{len(st.session_state.trial_balance)} accounts."
-                    )
-
-        if st.session_state.get("trial_balance") is not None:
-            st.subheader("Trial Balance")
-            st.dataframe(
-                st.session_state.trial_balance,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-            show_trial_balance_validation(
-                st.session_state.trial_balance_validation,
-                client_setup,
-            )
-
-            st.subheader("Export Working Paper")
-            st.write(
-                f"Export for **{client_setup.get('client_company_name') or 'Client'}** "
-                f"({client_setup.get('currency', '')})."
-            )
-
-            if st.button("Export Excel"):
-                try:
-                    transactions_for_export = calculate_vat_amounts(
-                        st.session_state.standardised_transactions
-                    )
-                    st.session_state.standardised_transactions = transactions_for_export
-
-                    output_path = export_to_excel(
-                        transactions_for_export,
-                        st.session_state.journal_entries,
-                        st.session_state.general_ledger,
-                        st.session_state.trial_balance,
-                        st.session_state.trial_balance_validation,
-                        client_setup=client_setup,
-                    )
-                    st.success(f"Exported to `{output_path}`")
-                except Exception as error:
-                    st.error(f"Export failed: {error}")
-
-else:
-    st.info("Complete Client Setup above, then upload a CSV or Excel file to get started.")
+render_wizard_navigation(current_step)

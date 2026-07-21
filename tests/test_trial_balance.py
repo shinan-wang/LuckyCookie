@@ -25,7 +25,7 @@ def test_tb_balances(app_module):
     gl = app_module.generate_general_ledger(journals)
     tb = app_module.generate_trial_balance(gl)
     validation = app_module.validate_trial_balance(tb)
-    assert validation["balanced"] == True
+    assert validation["balanced"]
 
 
 def test_tb_column_order_exact(app_module):

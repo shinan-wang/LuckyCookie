@@ -1,5 +1,8 @@
 # Python
 __pycache__/
+.mypy_cache/
+.ruff_cache/
+.cache/
 *.py[cod]
 *$py.class
 *.so
@@ -49,7 +52,24 @@ exports/pdf/*
 !exports/pdf/.gitkeep
 database/*
 !database/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
 
 # Environment variables
 .env
 .env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+secrets.json
+*service-account*.json
+
+# Local logs and coverage artifacts
+*.log
+.coverage
+coverage.xml
+htmlcov/
+.envrc

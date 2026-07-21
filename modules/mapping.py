@@ -6,14 +6,20 @@ source of truth for account codes, names, groups, and classifications —
 this module stores WTB Codes only and never duplicates account metadata.
 """
 
+import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
+from openpyxl import load_workbook
 
 from modules.trial_balance import load_wtb_master
 
 DEFAULT_MAPPING_LIBRARY_PATH = Path("templates/default_mapping_library.xlsx")
+RUNTIME_MAPPING_LIBRARY_PATH = Path("database/mapping_library.xlsx")
 
 GLOBAL_MAPPING_SHEET = "Global Mapping"
 CLIENT_MAPPING_SHEET = "Client Mapping"
@@ -30,6 +36,10 @@ CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 # "Rule Applied" labels recorded when the mapping engine fills a blank Account
 RULE_APPLIED_CLIENT_MAPPING = "Client Mapping"
 RULE_APPLIED_GLOBAL_MAPPING = "Global Mapping"
+
+
+class MappingConflictError(ValueError):
+    """Raised when confirmed client memory conflicts with an existing mapping."""
 
 
 def normalize_description(value) -> str:
@@ -98,7 +108,7 @@ def _validate_client_ids(sheet: pd.DataFrame, sheet_name: str) -> None:
     invalid = sheet[~sheet["Client ID"].apply(lambda value: bool(CLIENT_ID_PATTERN.fullmatch(value)))]
     if not invalid.empty:
         details = ", ".join(
-            f"'{row['Client ID']}' (Excel row {_excel_row(index)})"
+            f"'{row['Client ID']}' (Excel row {_excel_row(cast(int, index))})"
             for index, row in invalid.iterrows()
         )
         raise ValueError(
@@ -133,7 +143,8 @@ def _validate_mapping_rows(
     invalid_active = sheet[~sheet["Active"].isin(VALID_ACTIVE_VALUES)]
     if not invalid_active.empty:
         details = ", ".join(
-            f"'{row['Active'] or '(blank)'}' (Excel row {_excel_row(index)})"
+            f"'{row['Active'] or '(blank)'}' "
+            f"(Excel row {_excel_row(cast(int, index))})"
             for index, row in invalid_active.iterrows()
         )
         raise ValueError(
@@ -145,10 +156,13 @@ def _validate_mapping_rows(
     normalized = sheet["Raw Description"].apply(normalize_description)
     if with_client_id:
         keys = list(zip(sheet["Client ID"], normalized))
-        describe_key = lambda key: f"Client ID '{key[0]}' + '{key[1]}'"
     else:
         keys = list(normalized)
-        describe_key = lambda key: f"'{key}'"
+
+    def describe_key(key):
+        if with_client_id:
+            return f"Client ID '{key[0]}' + '{key[1]}'"
+        return f"'{key}'"
 
     key_series = pd.Series(keys, index=sheet.index)
     duplicates = []
@@ -257,6 +271,163 @@ def load_mapping_library(
     global_mapping = load_global_mapping(path, wtb_master)
     client_mapping = load_client_mapping(path, wtb_master)
     return global_mapping, client_mapping
+
+
+def ensure_runtime_mapping_library(
+    seed_path: Path | str = DEFAULT_MAPPING_LIBRARY_PATH,
+    runtime_path: Path | str = RUNTIME_MAPPING_LIBRARY_PATH,
+    wtb_master: pd.DataFrame | None = None,
+) -> Path:
+    """Return a validated runtime mapping workbook, copying the seed on first use."""
+    seed = Path(seed_path)
+    runtime = Path(runtime_path)
+
+    if wtb_master is None:
+        wtb_master = load_wtb_master()
+
+    if runtime.exists():
+        load_mapping_library(runtime, wtb_master)
+        return runtime
+
+    # Validate the tracked seed before copying it into ignored runtime storage.
+    load_mapping_library(seed, wtb_master)
+    runtime.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{runtime.stem}.",
+            suffix=runtime.suffix,
+            dir=runtime.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+        shutil.copy2(seed, temporary_path)
+        load_mapping_library(temporary_path, wtb_master)
+
+        # Another process may have won the first-use race. Its validated file wins.
+        if runtime.exists():
+            load_mapping_library(runtime, wtb_master)
+        else:
+            os.replace(temporary_path, runtime)
+            temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+    return runtime
+
+
+def remember_client_mapping(
+    client_id: str,
+    raw_description: str,
+    wtb_code: str,
+    *,
+    path: Path | str = RUNTIME_MAPPING_LIBRARY_PATH,
+    wtb_master: pd.DataFrame | None = None,
+    notes: str = "Human-confirmed AI suggestion",
+    overwrite: bool = False,
+) -> None:
+    """Atomically add or update one client mapping in the runtime workbook."""
+    mapping_path = Path(path)
+    if mapping_path.resolve() == DEFAULT_MAPPING_LIBRARY_PATH.resolve():
+        raise ValueError("The seed mapping template is read-only.")
+
+    if wtb_master is None:
+        wtb_master = load_wtb_master()
+
+    # Validate the proposed row through the same mapping contract used on load.
+    proposed = pd.DataFrame(
+        [[client_id, raw_description, wtb_code, "Yes", notes]],
+        columns=CLIENT_MAPPING_COLUMNS,
+    )
+    _validate_client_ids(proposed, CLIENT_MAPPING_SHEET)
+    _validate_mapping_rows(
+        proposed,
+        CLIENT_MAPPING_SHEET,
+        wtb_master,
+        with_client_id=True,
+    )
+
+    _, client_mapping = load_mapping_library(mapping_path, wtb_master)
+    normalized_description = normalize_description(raw_description)
+    existing = client_mapping[
+        (client_mapping["Client ID"] == client_id)
+        & (
+            client_mapping["Raw Description"].apply(normalize_description)
+            == normalized_description
+        )
+    ]
+    if not existing.empty:
+        existing_code = existing.iloc[0]["WTB Code"]
+        if existing_code != wtb_code and not overwrite:
+            raise MappingConflictError(
+                f"Client mapping already points to WTB Code '{existing_code}'."
+            )
+
+    workbook = load_workbook(mapping_path)
+    worksheet = workbook[CLIENT_MAPPING_SHEET]
+    headers = {
+        str(cell.value).strip(): cell.column
+        for cell in worksheet[1]
+        if cell.value is not None
+    }
+    if list(headers) != CLIENT_MAPPING_COLUMNS:
+        raise ValueError(
+            f"{CLIENT_MAPPING_SHEET} columns must exactly match the mapping schema."
+        )
+
+    target_row = None
+    for row_number in range(2, worksheet.max_row + 1):
+        row_client_id = worksheet.cell(
+            row_number, headers["Client ID"]
+        ).value
+        row_description = worksheet.cell(
+            row_number, headers["Raw Description"]
+        ).value
+        if (
+            str(row_client_id or "").strip() == client_id
+            and normalize_description(row_description or "") == normalized_description
+        ):
+            target_row = row_number
+            break
+
+    if target_row is None:
+        target_row = worksheet.max_row + 1
+
+    values = {
+        "Client ID": client_id,
+        "Raw Description": raw_description,
+        "WTB Code": wtb_code,
+        "Active": "Yes",
+        "Notes": notes,
+    }
+    for column_name, value in values.items():
+        worksheet.cell(target_row, headers[column_name], value)
+
+    # Keep any existing Excel table aligned with the expanded data range.
+    for table in worksheet.tables.values():
+        table.ref = f"A1:E{worksheet.max_row}"
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{mapping_path.stem}.",
+            suffix=mapping_path.suffix,
+            dir=mapping_path.parent,
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+        workbook.save(temporary_path)
+        load_mapping_library(temporary_path, wtb_master)
+        os.replace(temporary_path, mapping_path)
+        temporary_path = None
+    finally:
+        workbook.close()
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
