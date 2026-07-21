@@ -185,6 +185,7 @@ MAPPING_WIDGET_KEYS = (
     "wizard_mapping_description_column",
     "wizard_mapping_amount_mode",
     "wizard_mapping_amount_column",
+    "wizard_mapping_transaction_type_column",
     "wizard_mapping_money_in_column",
     "wizard_mapping_money_out_column",
     "wizard_mapping_reference_column",
@@ -454,6 +455,14 @@ COLUMN_HINTS = {
     "invoice": ["invoice number", "invoice no", "invoice #", "inv no", "invoice"],
     "balance": ["balance", "running balance", "account balance", "closing balance"],
     "amount": ["amount", "value", "transaction amount", "net"],
+    "transaction_type": [
+        "type",
+        "transaction type",
+        "entry type",
+        "direction",
+        "income/expense",
+        "debit/credit",
+    ],
     "money_in": ["money in", "paid in", "deposits", "receipts"],
     "money_out": ["money out", "paid out", "payments", "withdrawals"],
     "debit": ["debit", "debits"],
@@ -462,6 +471,37 @@ COLUMN_HINTS = {
 
 AMOUNT_MODE_SINGLE = "Single Amount column"
 AMOUNT_MODE_SPLIT = "Money In and Money Out columns"
+
+TRANSACTION_DIRECTION_ALIASES = {
+    "income": "money_in",
+    "credit": "money_in",
+    "cr": "money_in",
+    "money in": "money_in",
+    "inflow": "money_in",
+    "incoming": "money_in",
+    "receipt": "money_in",
+    "receipts": "money_in",
+    "deposit": "money_in",
+    "deposits": "money_in",
+    "revenue": "money_in",
+    "sale": "money_in",
+    "sales": "money_in",
+    "received": "money_in",
+    "expense": "money_out",
+    "debit": "money_out",
+    "dr": "money_out",
+    "money out": "money_out",
+    "outflow": "money_out",
+    "outgoing": "money_out",
+    "payment": "money_out",
+    "payments": "money_out",
+    "withdrawal": "money_out",
+    "withdrawals": "money_out",
+    "purchase": "money_out",
+    "purchases": "money_out",
+    "paid": "money_out",
+}
+AUTO_DETECT_TRANSACTION_DIRECTIONS = {"income", "expense", "debit", "credit"}
 
 # Stable client identifier for future Client Mapping Library records
 CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9_-]+$")
@@ -578,6 +618,54 @@ def detect_amount_mapping(columns: list[str]) -> dict:
     }
 
 
+def normalize_transaction_direction(value: Any) -> str | None:
+    """Return the canonical money direction for a supported source value."""
+    if is_blank_value(value):
+        return None
+    normalized = re.sub(r"[\s_-]+", " ", str(value).strip().casefold())
+    return TRANSACTION_DIRECTION_ALIASES.get(normalized)
+
+
+def detect_transaction_type_column(raw_data: pd.DataFrame) -> str:
+    """Detect a direction column by common header or mostly supported values."""
+    columns = list(raw_data.columns)
+    header_match = guess_column(columns, COLUMN_HINTS["transaction_type"])
+    if header_match != NONE_COLUMN:
+        return header_match
+
+    best_column = NONE_COLUMN
+    best_score = (0.0, 0)
+    for column in columns:
+        values = [value for value in raw_data[column].tolist() if not is_blank_value(value)]
+        if not values:
+            continue
+        recognized_count = sum(
+            str(value).strip().casefold() in AUTO_DETECT_TRANSACTION_DIRECTIONS
+            for value in values
+        )
+        score = (recognized_count / len(values), recognized_count)
+        if score[0] >= 0.8 and score > best_score:
+            best_column = column
+            best_score = score
+    return best_column
+
+
+def unsupported_transaction_type_values(
+    raw_data: pd.DataFrame, transaction_type_column: str
+) -> list[str]:
+    """List distinct mapped direction values that the importer cannot interpret."""
+    if transaction_type_column == NONE_COLUMN:
+        return []
+
+    unknown: dict[str, str] = {}
+    for value in raw_data[transaction_type_column].tolist():
+        if normalize_transaction_direction(value) is not None:
+            continue
+        display = "(blank)" if is_blank_value(value) else str(value).strip()
+        unknown.setdefault(display.casefold(), display)
+    return sorted(unknown.values(), key=str.casefold)
+
+
 def validate_column_mapping(
     date_column: str,
     description_column: str,
@@ -623,6 +711,7 @@ def build_mapping_summary(
     money_in_column: str,
     money_out_column: str,
     balance_column: str,
+    transaction_type_column: str = NONE_COLUMN,
 ) -> str:
     """Build the text summary shown before Apply Column Mapping."""
     summary_lines = [
@@ -635,6 +724,10 @@ def build_mapping_summary(
 
     if amount_mode == AMOUNT_MODE_SINGLE:
         summary_lines.append(f"Amount: {display_name_for_mapping(amount_column)}")
+        summary_lines.append(
+            "Transaction Type: "
+            f"{display_name_for_mapping(transaction_type_column)}"
+        )
     else:
         summary_lines.extend(
             [
@@ -920,6 +1013,7 @@ def build_standardised_dataframe(
     money_in_column: str,
     money_out_column: str,
     client_setup: dict,
+    transaction_type_column: str = NONE_COLUMN,
 ) -> pd.DataFrame:
     """
     Convert the raw upload into Lucky Cookie's standard transaction layout.
@@ -939,8 +1033,20 @@ def build_standardised_dataframe(
 
     if amount_mode == AMOUNT_MODE_SINGLE:
         amount = safe_numeric_series(raw_data, amount_column)
-        standardised["Money In"] = amount.where(amount > 0, 0)
-        standardised["Money Out"] = amount.where(amount < 0, 0).abs()
+        money_in = amount.where(amount > 0, 0)
+        money_out = amount.where(amount < 0, 0).abs()
+        if transaction_type_column != NONE_COLUMN:
+            directions = raw_data[transaction_type_column].map(
+                normalize_transaction_direction
+            )
+            absolute_amount = amount.abs()
+            income_rows = directions == "money_in"
+            expense_rows = directions == "money_out"
+            money_in = money_in.mask(income_rows, absolute_amount).mask(expense_rows, 0)
+            money_out = money_out.mask(expense_rows, absolute_amount).mask(income_rows, 0)
+            amount = money_in - money_out
+        standardised["Money In"] = money_in
+        standardised["Money Out"] = money_out
         standardised["Amount"] = amount
     else:
         money_in = safe_numeric_series(raw_data, money_in_column)
@@ -4142,6 +4248,7 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
 
     column_choices = column_dropdown_options(source_columns)
     detected_amount_mapping = detect_amount_mapping(source_columns)
+    detected_transaction_type_column = detect_transaction_type_column(raw_data)
     saved_mapping = st.session_state.get("selected_column_mapping") or {}
 
     mapping_col_left, mapping_col_right = st.columns(2)
@@ -4185,6 +4292,7 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
         )
 
         amount_column = NONE_COLUMN
+        transaction_type_column = NONE_COLUMN
         money_in_column = NONE_COLUMN
         money_out_column = NONE_COLUMN
 
@@ -4227,6 +4335,23 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
 
     with mapping_col_right:
         st.markdown("**Optional mapping**")
+
+        if amount_mode == AMOUNT_MODE_SINGLE:
+            transaction_type_column = st.selectbox(
+                "Transaction Type column",
+                options=column_choices,
+                key="wizard_mapping_transaction_type_column",
+                index=mapping_choice_index(
+                    column_choices,
+                    saved_mapping,
+                    "transaction_type_column",
+                    detected_transaction_type_column,
+                ),
+                help=(
+                    "Optional direction field such as Income/Expense or Debit/Credit. "
+                    "When omitted, positive and negative Amount values determine direction."
+                ),
+            )
 
         reference_column = st.selectbox(
             "Reference column",
@@ -4284,6 +4409,11 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
         money_in_column=money_in_column,
         money_out_column=money_out_column,
     )
+    unsupported_transaction_types = (
+        unsupported_transaction_type_values(raw_data, transaction_type_column)
+        if amount_mode == AMOUNT_MODE_SINGLE
+        else []
+    )
 
     st.subheader("Import Mapping Summary")
     st.text(
@@ -4298,8 +4428,19 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
             money_in_column=money_in_column,
             money_out_column=money_out_column,
             balance_column=balance_column,
+            transaction_type_column=transaction_type_column,
         )
     )
+
+    if unsupported_transaction_types:
+        unknown_values = ", ".join(
+            f"`{value}`" for value in unsupported_transaction_types
+        )
+        st.warning(
+            "Unsupported Transaction Type value(s): "
+            f"{unknown_values}. Those rows will use the positive/negative Amount "
+            "fallback and should be reviewed."
+        )
 
     if missing_required_fields:
         st.error(
@@ -4318,6 +4459,7 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
         "balance_column": balance_column,
         "amount_mode": amount_mode,
         "amount_column": amount_column,
+        "transaction_type_column": transaction_type_column,
         "money_in_column": money_in_column,
         "money_out_column": money_out_column,
     }
@@ -4382,6 +4524,7 @@ elif current_step == WIZARD_STEP_MAP and isinstance(
             money_in_column=money_in_column,
             money_out_column=money_out_column,
             client_setup=client_setup,
+            transaction_type_column=transaction_type_column,
         )
         mapped_transactions = flag_unparseable_amount_rows(mapped_transactions, amount_issues)
         # Exact mappings prefill blank Accounts before the keyword suggestions.
