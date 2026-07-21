@@ -62,7 +62,7 @@ release keeps Accounting Review as the stable workflow.
 - Strict validated persistence
 - Downstream Entity Finance steps intentionally locked
 
-Not yet implemented for Entity Finance:
+Not yet available in Entity Finance:
 
 - Transaction processing
 - Entity matching
@@ -78,7 +78,7 @@ The available FX methods are configuration foundations only:
 - Manual Period Rate
 - No Consolidated Conversion
 
-There is no live FX provider or completed conversion engine.
+These FX methods do not yet perform conversion. There is no live FX provider or completed conversion engine.
 
 ## 🎯 Why Lucky Cookie
 
