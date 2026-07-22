@@ -30,6 +30,7 @@ release keeps Accounting Review as the stable workflow.
 - [Architecture overview](#architecture-overview)
 - [Workflows](#workflows)
 - [Quick start](#quick-start)
+- [Try the demo](#try-the-demo)
 - [Configuration and environment variables](#configuration-and-environment-variables)
 - [Local data and privacy](#local-data-and-privacy)
 - [Testing and quality checks](#testing-and-quality-checks)
@@ -244,6 +245,17 @@ On Windows PowerShell, activate the environment with:
 ```
 
 No Docker configuration is included in this release.
+
+## Try the demo
+
+Use the synthetic EUR sample ledger included in this repository:
+
+`samples/LuckyCookie_Demo_Ledger.xlsx`
+
+The sample is designed for the Lucky Cookie import and review workflow. It
+contains only synthetic data and uses a single EUR currency. Mixed-currency
+uploads are intentionally blocked in the current MVP to prevent incompatible
+amounts from being silently combined.
 
 ## 🔐 Configuration and environment variables
 
